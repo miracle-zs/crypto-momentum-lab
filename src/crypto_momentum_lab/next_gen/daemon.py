@@ -80,6 +80,7 @@ class NextGenDaemon:
         )
         self.stop_event = stop_event or asyncio.Event()
         self._private_stop = asyncio.Event()
+        self._private_gap_detected = asyncio.Event()
         self._candle_feed = BinanceClosedCandle15mFeed(
             config=ClosedCandle15mFeedConfig(
                 websocket_url=get_binance_urls(environment)[2],
@@ -95,7 +96,17 @@ class NextGenDaemon:
             on_active_symbols_change=self._candle_feed.set_symbols,
         )
         self.state.scheduled_risk_window = ScheduledRiskWindowConfig.from_environment()
-        self.ws_client.on_status_change = self.state.on_ws_status_change
+        def on_private_status_change(connected: bool) -> None:
+            self.state.on_ws_status_change(connected)
+            if (
+                not connected
+                and self.state.private_stream_gap
+                and not self.stop_event.is_set()
+                and not self._private_stop.is_set()
+            ):
+                self._private_gap_detected.set()
+
+        self.ws_client.on_status_change = on_private_status_change
         self.state.attach_ws_client(self.ws_client)
         self.entry_sizer = EntrySizer(self.state, account_config.execution_inputs)
 
@@ -308,6 +319,7 @@ class NextGenDaemon:
     async def _wait_for_stop(self) -> None:
         """等待外部停止信号并平稳触发 TaskGroup 退出"""
         await self.stop_event.wait()
+        self._private_gap_detected.set()
         self.state.is_draining = True
         self.state.set_system_mode(SystemMode.DRAINING)
         log.info("stop_event_received_shutting_down", account=self.account_label)
@@ -543,6 +555,14 @@ class NextGenDaemon:
                     tg.create_task(
                         self.ws_client.run_stream(stop_event=self._private_stop)
                     )
+                    async def restart_on_private_gap() -> None:
+                        await self._private_gap_detected.wait()
+                        if not self.stop_event.is_set():
+                            raise RuntimeError(
+                                "Private stream interrupted with active account responsibility; restart required"
+                            )
+
+                    tg.create_task(restart_on_private_gap())
                     tg.create_task(
                         self.market_data_provider.run(stop_event=self.stop_event)
                     )

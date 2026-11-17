@@ -89,6 +89,31 @@ def clean_account_snapshot() -> AccountSnapshot:
     )
 
 
+def test_private_disconnect_requests_restart_only_with_responsibility(
+    account_config, mock_rest_client: AsyncMock
+) -> None:
+    daemon = NextGenDaemon(
+        environment="live",
+        account_label="a1",
+        db=InMemoryTradingRepository(),
+        rest_client=mock_rest_client,
+        account_config=account_config,
+    )
+    daemon.state.system_mode = SystemMode.RUNNING
+    daemon.ws_client.on_status_change(False)
+    assert not daemon._private_gap_detected.is_set()
+
+    daemon.state.system_mode = SystemMode.RUNNING
+    daemon.state.batches["batch"] = PositionBatch(
+        "live", "a1", "batch", "BTCUSDT", "LONG", Decimal("1"),
+        Decimal("60000"), datetime.now(UTC),
+    )
+    daemon.ws_client.on_status_change(False)
+    assert daemon._private_gap_detected.is_set()
+    assert not daemon.state.can_submit_entry_order()
+    assert not daemon.state.can_submit_exit_order()
+
+
 @pytest.fixture
 def mock_rest_client(clean_account_snapshot: AccountSnapshot) -> AsyncMock:
     mock_client = AsyncMock()
@@ -601,6 +626,36 @@ async def test_exit_candle_subscriptions_follow_restored_and_current_responsibil
     finally:
         candle_task.cancel()
         await asyncio.gather(candle_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_private_gap_terminates_running_daemon(account_config, mock_rest_client):
+    repo = InMemoryTradingRepository()
+    repo.risk_configs[("live", "a1")] = risk_config()
+    daemon = NextGenDaemon(
+        environment="live", account_label="a1", account_config=account_config,
+        db=repo, rest_client=mock_rest_client,
+        ws_client=BinanceUserDataStream(mock_rest_client, ws_connector=False),
+        market_data_provider=AsyncMock(),
+    )
+    task = asyncio.create_task(daemon.run())
+    try:
+        async with asyncio.timeout(3):
+            while daemon.state.system_mode != SystemMode.RUNNING:
+                await asyncio.sleep(0.01)
+        daemon.state.batches["batch"] = PositionBatch(
+            "live", "a1", "batch", "BTCUSDT", "LONG", Decimal("1"),
+            Decimal("60000"), datetime.now(UTC),
+        )
+        daemon.ws_client.on_status_change(False)
+        with pytest.raises(ExceptionGroup) as exc:
+            await asyncio.wait_for(task, timeout=3)
+        assert "restart required" in str(exc.value.exceptions[0])
+        assert "live:a1" not in repo._held_locks
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
