@@ -19,7 +19,7 @@ type _StateKey = tuple[UUID, CaptureStream, str]
 class _ObservedState:
     last_exchange_sequence: str | None
     last_exchange_event_at: datetime | None
-    last_payload: bytes
+    last_payload: JsonValue
 
 
 class StreamQualityTracker:
@@ -58,7 +58,6 @@ class StreamQualityTracker:
             return ()
         key = (envelope.connection_session_id, envelope.stream, symbol)
         previous = self._observed.get(key)
-        current_payload = _payload_bytes(envelope)
         events: list[QualityEvent] = []
 
         if previous is not None:
@@ -82,7 +81,7 @@ class StreamQualityTracker:
                 envelope.stream is CaptureStream.AGG_TRADE
                 and envelope.exchange_sequence is not None
                 and envelope.exchange_sequence == previous.last_exchange_sequence
-                and current_payload == previous.last_payload
+                and _same_payload(envelope.raw_payload, previous.last_payload)
             ):
                 events.append(
                     self._quality_event(
@@ -112,7 +111,7 @@ class StreamQualityTracker:
             elif (
                 envelope.stream is not CaptureStream.KLINE_1M
                 and envelope.stream is not CaptureStream.AGG_TRADE
-                and current_payload == previous.last_payload
+                and _same_payload(envelope.raw_payload, previous.last_payload)
             ):
                 events.append(
                     self._quality_event(
@@ -125,7 +124,7 @@ class StreamQualityTracker:
         self._observed[key] = _ObservedState(
             last_exchange_sequence=envelope.exchange_sequence,
             last_exchange_event_at=envelope.exchange_event_at,
-            last_payload=current_payload,
+            last_payload=envelope.raw_payload,
         )
         return tuple(events)
 
@@ -221,12 +220,12 @@ class StreamQualityTracker:
         )
 
 
-def _payload_bytes(envelope: RawEnvelope) -> bytes:
-    return json.dumps(
-        envelope.raw_payload,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
+def _same_payload(current: JsonValue, previous: JsonValue) -> bool:
+    # Python equality conflates e.g. true and 1. Preserve canonical JSON
+    # comparison for possible duplicates only.
+    return current == previous and json.dumps(current, sort_keys=True) == json.dumps(
+        previous, sort_keys=True
+    )
 
 
 def _agg_trade_gap(

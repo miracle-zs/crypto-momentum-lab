@@ -172,22 +172,41 @@ class CaptureCoordinator:
                 self._realtime_envelope_sink,
                 processing_batch,
             )
-            tasks = tuple(
-                asyncio.create_task(self._process_envelope(envelope))
-                for envelope in processing_batch
-                if self._requires_side_effect_processing(envelope)
-            )
-            results = (
-                await asyncio.gather(*tasks, return_exceptions=True) if tasks else ()
-            )
-
-            failures = tuple(
-                result for result in results if isinstance(result, Exception)
-            )
-            if failures:
-                reason = f"archive failure: {failures[0]}"
-                await self._halt(reason)
-                raise failures[0]
+            # Quality tracking is synchronous and ordered. Only actual I/O
+            # needs a task. Keep archive acknowledgements tied to each append.
+            archives: list[tuple[RawEnvelope, tuple[QualityEvent, ...]]] = []
+            quality_events: list[QualityEvent] = []
+            try:
+                for envelope in processing_batch:
+                    if (
+                        self._archive_streams is None
+                        or envelope.stream in self._archive_streams
+                    ):
+                        archives.append((envelope, self._quality.observe(envelope)))
+                    elif envelope.stream is not CaptureStream.BOOK_TICKER:
+                        quality_events.extend(self._quality.observe(envelope))
+            except Exception as error:
+                await self._halt(f"archive failure: {error}")
+                raise
+            tasks = [
+                asyncio.create_task(self._archive_envelope(envelope, events))
+                for envelope, events in archives
+            ]
+            if quality_events:
+                tasks.append(
+                    asyncio.create_task(
+                        self._repository.save_quality_events(quality_events)
+                    )
+                )
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        await self._halt(f"archive failure: {result}")
+                        raise result
+            elif self._queue.size:
+                # A backlogged queue can drain without any other suspension.
+                await asyncio.sleep(0)
 
             await self._publish_batch(
                 self._archived_envelope_sink,
@@ -197,29 +216,13 @@ class CaptureCoordinator:
             for envelope in batch:
                 self._queue.task_done(envelope)
 
-    async def _process_envelope(self, envelope: RawEnvelope) -> None:
-        quality_events = self._quality.observe(envelope)
-        should_archive = (
-            self._archive_streams is None or envelope.stream in self._archive_streams
-        )
-        acknowledgement = (
-            await self._archive.append(envelope) if should_archive else None
-        )
+    async def _archive_envelope(
+        self, envelope: RawEnvelope, quality_events: tuple[QualityEvent, ...]
+    ) -> None:
+        acknowledgement = await self._archive.append(envelope)
         await self._save_quality_events(quality_events)
         if acknowledgement is not None and self._acknowledgement_sink is not None:
             await self._acknowledgement_sink(acknowledgement)
-
-    def _requires_side_effect_processing(self, envelope: RawEnvelope) -> bool:
-        # bookTicker is a realtime-only latest-value stream in the server
-        # profile. It has no durable archive and no useful sequence-gap
-        # invariant for the strategy, so don't create a task or serialize a
-        # quality payload for every quote. The realtime publisher has already
-        # consumed the coalesced envelope above.
-        return not (
-            envelope.stream is CaptureStream.BOOK_TICKER
-            and self._archive_streams is not None
-            and envelope.stream not in self._archive_streams
-        )
 
     async def _save_quality_events(
         self,

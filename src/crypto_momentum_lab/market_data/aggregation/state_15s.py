@@ -314,7 +314,7 @@ class MarketState15sAccumulator:
             event.exchange != self.exchange
             or event.environment != self.environment
             or event.symbol != self.symbol
-            or bucket_start_15s(event.event_at) != self.bucket_start
+            or not self.bucket_start <= event.event_at < self.bucket_end
         ):
             raise ValueError("event does not belong to this market-state bucket")
 

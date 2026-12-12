@@ -8,6 +8,41 @@ from crypto_momentum_lab.next_gen.dashboard import NextGenDashboardQueries
 from crypto_momentum_lab.persistence.postgres.models import StrategyRuntimeEventRow
 
 
+async def test_batched_equity_curves_keep_independent_peaks_and_initial_values():
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    sessions = MagicMock()
+    session = sessions.return_value.__aenter__.return_value
+    result = MagicMock()
+    result.mappings.return_value.all.return_value = [
+        {
+            "label": label,
+            "occurred_at": now - timedelta(minutes=minutes),
+            "account_equity": value,
+            "margin_used": None,
+            "margin_occupancy_ratio": None,
+        }
+        for label, minutes, value in (
+            ("a1", 12, "100"),
+            ("a2", 12, "20"),
+            ("a1", 6, "200"),
+            ("a2", 6, None),
+            ("a2", 0, "10"),
+            ("a1", 0, "150"),
+        )
+    ]
+    session.execute = AsyncMock(return_value=result)
+    queries = NextGenDashboardQueries(sessions, (), clock=lambda: now)
+    labels = ("a2", "a1", "a3")
+    _, _, _, curves = await queries._equity_points(labels, "24h")
+    session.execute.assert_awaited_once()
+    assert session.execute.await_args.args[1]["labels"] == labels
+    assert curves["a1"][-1].equity_change_ratio == "0.5"
+    assert curves["a1"][-1].drawdown_ratio == "-0.25"
+    assert curves["a2"][-1].drawdown == "-10"
+    assert len(curves["a2"]) == 2
+    assert curves["a3"] == []
+
+
 async def test_fleet_reads_once_and_keeps_missing_account_in_manifest_order(
     account_config,
 ):

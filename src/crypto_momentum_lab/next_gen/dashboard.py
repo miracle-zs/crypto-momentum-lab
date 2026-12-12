@@ -228,21 +228,28 @@ class NextGenDashboardQueries:
         )
 
     async def _equity_points(
-        self, account_label: str, equity_range: str
-    ) -> tuple[datetime, datetime, int, list[LiveAccountMetricPointResponse]]:
+        self, labels: tuple[str, ...], equity_range: str
+    ) -> tuple[
+        datetime, datetime, int, dict[str, list[LiveAccountMetricPointResponse]]
+    ]:
         window, interval = account_equity_range(equity_range)
         end = self._clock()
         start = end - window
-        # Sample the 24-hour window with at most 241 indexed probes.
+        # All accounts share one clock and at most 241 indexed probes each.
         statement = text("""
-            SELECT point.occurred_at, point.details
-            FROM generate_series(
+            SELECT accounts.label, point.occurred_at,
+                   point.details ->> 'account_equity' AS account_equity,
+                   point.details ->> 'margin_used' AS margin_used,
+                   point.details ->> 'margin_occupancy_ratio' AS margin_occupancy_ratio
+            FROM unnest(CAST(:labels AS text[])) AS accounts(label)
+            CROSS JOIN generate_series(
                 CAST(:start_at AS timestamptz), CAST(:end_at AS timestamptz),
                 make_interval(secs => :interval)
             ) AS buckets(bucket)
             JOIN LATERAL (
                 SELECT occurred_at, details FROM strategy_runtime_events
-                WHERE run_id = :run_id AND event_type = 'nextgen_runtime_status'
+                WHERE run_id = 'nextgen:live:' || accounts.label
+                  AND event_type = 'nextgen_runtime_status'
                   AND occurred_at >= buckets.bucket
                   AND occurred_at < buckets.bucket + make_interval(secs => :interval)
                   AND occurred_at <= :end_at
@@ -259,30 +266,32 @@ class NextGenDashboardQueries:
                             "start_at": start,
                             "end_at": end,
                             "interval": interval,
-                            "run_id": f"nextgen:live:{account_label}",
+                            "labels": labels,
                         },
                     )
                 )
                 .mappings()
                 .all()
             )
-        points = []
-        peak = None
-        initial = None
+        curves: dict[str, list[LiveAccountMetricPointResponse]] = {
+            label: [] for label in labels
+        }
+        initials: dict[str, Decimal] = {}
+        peaks: dict[str, Decimal] = {}
         for row in rows:
-            payload = row["details"]
-            account_equity = payload.get("account_equity")
+            account_equity = row["account_equity"]
             if account_equity is None:
                 continue
             equity = Decimal(account_equity)
-            peak = equity if peak is None else max(peak, equity)
-            initial = equity if initial is None else initial
-            points.append(
+            label = row["label"]
+            initial = initials.setdefault(label, equity)
+            peak = peaks[label] = max(peaks.get(label, equity), equity)
+            curves[label].append(
                 LiveAccountMetricPointResponse(
                     observed_at=row["occurred_at"],
                     equity=str(equity),
-                    margin_used=payload.get("margin_used"),
-                    margin_occupancy_ratio=payload.get("margin_occupancy_ratio"),
+                    margin_used=row["margin_used"],
+                    margin_occupancy_ratio=row["margin_occupancy_ratio"],
                     equity_change_ratio=None
                     if initial == 0
                     else str((equity - initial) / initial),
@@ -290,24 +299,25 @@ class NextGenDashboardQueries:
                     drawdown_ratio=None if peak == 0 else str((equity - peak) / peak),
                 )
             )
-        return start, end, interval, points
+        return start, end, interval, curves
 
     async def live_account_metrics(
         self, equity_range: str = "24h"
     ) -> LiveAccountMetricsResponse:
         accounts = []
         summaries = []
-        for label, (summary, _) in (await self._statuses()).items():
+        statuses = await self._statuses()
+        start, end, interval, curves = await self._equity_points(
+            tuple(statuses), equity_range
+        )
+        for label, (summary, _) in statuses.items():
             summaries.append(summary)
-            start, end, interval, points = await self._equity_points(
-                label, equity_range
-            )
             accounts.append(
                 LiveAccountMetricsAccountResponse(
                     account_label=label,
                     environment="live",
                     status=summary.status,
-                    metrics_curve=points,
+                    metrics_curve=curves[label],
                 )
             )
         return LiveAccountMetricsResponse(
@@ -624,7 +634,8 @@ class NextGenDashboardQueries:
                     ),
                 }
             )
-        start, end, interval, points = await self._equity_points(label, equity_range)
+        start, end, interval, curves = await self._equity_points((label,), equity_range)
+        points = curves[label]
         return AccountOverviewResponse(
             status=summary.status,
             observed_at=summary.observed_at,

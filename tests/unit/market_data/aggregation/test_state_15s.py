@@ -1,6 +1,9 @@
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
+
+import pytest
 
 from crypto_momentum_lab.domain.market.models import (
     AggressorSide,
@@ -145,6 +148,18 @@ def test_different_symbols_produce_separate_states() -> None:
         ("BTCUSDT", 1),
         ("ETHUSDT", 1),
     ]
+
+
+def test_accumulator_accepts_only_half_open_bucket() -> None:
+    trade = _trade(sequence=1)
+    bucket = MarketState15sAccumulator.for_bucket(trade)
+    tick = timedelta(microseconds=1)
+    bucket.observe(replace(trade, event_at=bucket.bucket_start))
+    bucket.observe(replace(trade, event_at=bucket.bucket_end - tick))
+    for outside in (bucket.bucket_start - tick, bucket.bucket_end):
+        with pytest.raises(ValueError, match="does not belong"):
+            bucket.observe(replace(trade, event_at=outside))
+    assert bucket.trade_count == 2
 
 
 def test_incremental_accumulator_snapshots_without_consuming_the_bucket() -> None:

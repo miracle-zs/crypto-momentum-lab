@@ -26,6 +26,7 @@ from crypto_momentum_lab.market_data.capture.coordinator import (
     CaptureCoordinator,
 )
 from crypto_momentum_lab.market_data.capture.queue import BoundedEnvelopeQueue
+from crypto_momentum_lab.market_data.quality.tracker import StreamQualityTracker
 
 
 class ControlledArchive:
@@ -288,6 +289,36 @@ async def test_realtime_envelope_sink_yields_between_immediate_callbacks(
         if not marker_task.done():
             marker_task.cancel()
         await asyncio.gather(marker_task, return_exceptions=True)
+
+
+async def test_non_archived_quality_events_are_written_once_in_arrival_order(
+    raw_envelope: RawEnvelope,
+) -> None:
+    repository = AsyncMock(spec=FakeCaptureRepository)
+    archive = ControlledArchive()
+    queue = BoundedEnvelopeQueue(max_events=10, max_bytes=100000)
+    coordinator = CaptureCoordinator(
+        queue=queue,
+        archive=archive,
+        quality=StreamQualityTracker(),
+        repository=repository,
+        archive_streams=frozenset({CaptureStream.FORCE_ORDER}),
+    )
+    for index, sequence in enumerate(("42", "44", "44", "45"), start=1):
+        await coordinator.submit(
+            replace(raw_envelope, local_sequence=index, exchange_sequence=sequence)
+        )
+    task = asyncio.create_task(coordinator.run())
+    await coordinator.stop()
+    await task
+    repository.save_quality_events.assert_awaited_once()
+    events = repository.save_quality_events.await_args.args[0]
+    assert [(e.local_sequence, e.category) for e in events] == [
+        (2, QualityCategory.SEQUENCE_GAP),
+        (3, QualityCategory.DUPLICATE),
+    ]
+    assert queue.current_bytes == 0
+    assert archive.appended == []
 
 
 async def test_coordinator_only_archives_selected_streams(

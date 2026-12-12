@@ -25,6 +25,16 @@ def test_duplicate_exchange_sequence_is_recorded(
     assert [event.category for event in events] == [QualityCategory.DUPLICATE]
 
 
+def test_duplicate_matching_keeps_json_types_and_ignores_object_key_order(
+    raw_envelope: RawEnvelope,
+) -> None:
+    tracker = StreamQualityTracker()
+    tracker.observe(replace(raw_envelope, raw_payload={"a": True, "b": 2}))
+    assert tracker.observe(replace(raw_envelope, raw_payload={"a": 1, "b": 2})) == ()
+    events = tracker.observe(replace(raw_envelope, raw_payload={"b": 2, "a": 1}))
+    assert [event.category for event in events] == [QualityCategory.DUPLICATE]
+
+
 def test_numeric_sequence_gap_is_recorded(
     raw_envelope: RawEnvelope,
 ) -> None:
