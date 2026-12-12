@@ -7,6 +7,8 @@ from decimal import Decimal, InvalidOperation
 
 from crypto_momentum_lab.domain.market.models import MarketState15s
 
+_STATE_FIELDS = tuple(field.name for field in fields(MarketState15s))
+
 
 class MarketStateCodecError(ValueError):
     """A market-state payload does not satisfy the domain data contract."""
@@ -14,10 +16,7 @@ class MarketStateCodecError(ValueError):
 
 def market_state_to_payload(state: MarketState15s) -> dict[str, object]:
     """Encode one market state using JSON primitives only."""
-    return {
-        item.name: _encode_value(getattr(state, item.name))
-        for item in fields(MarketState15s)
-    }
+    return {name: _encode_value(getattr(state, name)) for name in _STATE_FIELDS}
 
 
 def market_state_from_payload(
@@ -127,10 +126,10 @@ def _optional_datetime(
 
 def _require_decimal(payload: Mapping[str, object], name: str) -> Decimal:
     value = payload.get(name)
-    if not isinstance(value, str | int | float) or isinstance(value, bool):
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
         raise MarketStateCodecError(f"{name} must be numeric")
     try:
-        return Decimal(str(value))
+        return Decimal(value if isinstance(value, str) else str(value))
     except InvalidOperation as cause:
         raise MarketStateCodecError(f"{name} is not numeric") from cause
 

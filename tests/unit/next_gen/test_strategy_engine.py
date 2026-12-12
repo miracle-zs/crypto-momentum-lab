@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -91,6 +91,47 @@ async def strategy_setup(account_config):
         yield state, repository, rest, executor, strategy, states[-1]
     finally:
         await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_no_signal_updates_market_state_without_order_admission(
+    strategy_setup, monkeypatch
+):
+    state, repository, rest, _, strategy, last = strategy_setup
+    gate = Mock(wraps=state.can_submit_entry_order)
+    monkeypatch.setattr(state, "can_submit_entry_order", gate)
+    quiet = replace(last, close_price=Decimal("100"))
+
+    assert await strategy.on_market_state(quiet) == []
+
+    gate.assert_not_called()
+    assert state.latest_prices[quiet.symbol] == quiet.close_price
+    sample = strategy.market_data_observation
+    assert sample["bucket_end"] == quiet.bucket_end.isoformat()
+    assert (
+        strategy.runtime.checkpoint().last_processed_at_by_symbol[quiet.symbol]
+        == quiet.bucket_start
+    )
+    assert not repository.entry_signals
+    rest.post_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_signal_without_candidate_still_records_observation(
+    strategy_setup, monkeypatch
+):
+    _, repository, rest, _, strategy, last = strategy_setup
+    decision = strategy.runtime.on_market_state(last)
+    assert decision.signals
+    monkeypatch.setattr(
+        strategy.runtime,
+        "on_market_state",
+        Mock(return_value=replace(decision, candidates=())),
+    )
+
+    assert await strategy.on_market_state(last) == []
+    assert repository.entry_signals[0]["signal_id"] == decision.signals[0].signal_id
+    rest.post_order.assert_not_awaited()
 
 
 @pytest.mark.asyncio

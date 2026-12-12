@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,7 +26,7 @@ class MarketDataFeed:
 
     def __init__(
         self,
-        symbols: list[str],
+        symbols: Collection[str],
         on_market_state: Callable[[MarketState15s], Any],
         hub_url: str | None = None,
         ws_connector: Any = None,
@@ -35,7 +35,7 @@ class MarketDataFeed:
         consumer_id: str = "nextgen",
         on_connection_change: Callable[[bool], None] | None = None,
     ) -> None:
-        self.symbols = [s.upper() for s in symbols]
+        self.symbols = frozenset(s.upper() for s in symbols)
         self.on_market_state = on_market_state
         self.hub_url = (
             hub_url.rstrip("/")
@@ -59,7 +59,7 @@ class MarketDataFeed:
             "market_feed_starting",
             source="hub",
             url=target_url,
-            symbols=self.symbols,
+            symbols=sorted(self.symbols),
         )
 
         backoff = self.initial_backoff

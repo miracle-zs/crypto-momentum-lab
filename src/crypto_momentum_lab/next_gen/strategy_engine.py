@@ -20,6 +20,7 @@ from crypto_momentum_lab.next_gen.client import BinanceOrderRejectedError
 from crypto_momentum_lab.next_gen.engine import AccountState
 from crypto_momentum_lab.next_gen.executor import OrderExecutor
 from crypto_momentum_lab.next_gen.models import OrderStatus, generate_batch_id
+from crypto_momentum_lab.next_gen.persistence import TradingRepositoryProtocol
 from crypto_momentum_lab.next_gen.sizing import EntrySizer, EntrySizingUnavailable
 from crypto_momentum_lab.next_gen.symbol_rules import SymbolRulesRegistry
 from crypto_momentum_lab.strategies.registry import build_runtime_strategy
@@ -45,7 +46,7 @@ class MomentumStrategyEngine:
         self.order_executor = order_executor
         self.account_config = account_config
         self.market_environment = market_environment
-        self.symbols = list(symbols) if symbols is not None else []
+        self.symbols = frozenset(symbols) if symbols is not None else frozenset()
         self._explicit_symbols = symbols is not None
         self.symbol_rules = symbol_rules
         self.quote_volume_provider: QuoteVolume24hProvider | None = None
@@ -103,18 +104,19 @@ class MomentumStrategyEngine:
             and row["contractType"] == "PERPETUAL"
         }
         if self._explicit_symbols:
-            if not set(self.symbols) <= tradable:
+            if not self.symbols <= tradable:
                 raise ValueError("Requested symbols are not tradable USDT perpetuals")
         else:
-            self.symbols = sorted(
+            self.symbols = frozenset(
                 symbol for symbol in tradable if self.symbol_rules.has_filter(symbol)
             )
-        for symbol in self.symbols:
+        ordered_symbols = sorted(self.symbols)
+        for symbol in ordered_symbols:
             self.symbol_rules.get_filter(symbol)
         required_data = self.runtime.required_data()
         history = await db.async_get_historical_market_states(
             self.market_environment,
-            self.symbols,
+            ordered_symbols,
             required_data.warmup_buckets,
         )
         for market_state in history:
@@ -173,6 +175,13 @@ class MomentumStrategyEngine:
         }
         if not self.market_connected:
             return []
+        repository = self.state.db
+        if repository is None:
+            raise RuntimeError("Strategy execution requires a durable repository")
+        # A candidate must reference a signal. Signal-only decisions still
+        # need telemetry, but empty decisions require no order admission work.
+        if not decision.signals:
+            return []
         filter_context: dict[str, Any] = {
             "entry_enabled": self.state.can_submit_entry_order(),
             "entry_long_only": self.account_config.execution_inputs.entry_long_only,
@@ -193,11 +202,14 @@ class MomentumStrategyEngine:
                     )
         try:
             return await self._submit_candidates(
-                decision, market_state, now, filter_context=filter_context
+                decision,
+                market_state,
+                now,
+                repository=repository,
+                filter_context=filter_context,
             )
         finally:
             # Observations follow submission; their failure must not change trading.
-            repository = self.state.db
             for signal in decision.signals:
                 recorded_at = datetime.now(UTC)
                 try:
@@ -209,12 +221,6 @@ class MomentumStrategyEngine:
                         ].items()
                         if value["signal_id"] == signal.signal_id
                     }
-                    if repository is None:
-                        log.warning(
-                            "entry_signal_not_persisted_without_repository",
-                            signal_id=signal.signal_id,
-                        )
-                        continue
                     context["universe"] = await repository.async_get_signal_universe(
                         market_state.bucket_end, signal.symbol
                     )
@@ -261,13 +267,11 @@ class MomentumStrategyEngine:
         market_state: MarketState15s,
         now: datetime,
         *,
+        repository: TradingRepositoryProtocol,
         filter_context: dict[str, Any],
     ) -> list[str]:
         symbol = market_state.symbol
         submitted = []
-        repository = self.state.db
-        if repository is None:
-            raise RuntimeError("Strategy execution requires a durable repository")
         for raw_candidate in decision.candidates:
             result: dict[str, Any] = {
                 "passed": False,
