@@ -1,11 +1,13 @@
 """Read-only current trading views over NextGen orders and batches."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from sqlalchemy import func, select, text, tuple_, union_all
+from sqlalchemy import String, bindparam, column, func, select, text, union_all
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from crypto_momentum_lab.live_rollout.runtime_manifest import LiveRuntimeAccount
@@ -38,6 +40,7 @@ from crypto_momentum_lab.persistence.postgres.models import (
     StrategyRuntimeEventRow,
 )
 
+_UNFILLED_LIMIT_STATUSES = ("CANCELED", "EXPIRED", "REJECTED")
 EquityRange = Literal["24h"]
 _EQUITY_RANGES: dict[str, tuple[timedelta, int]] = {
     "24h": (timedelta(hours=24), 6 * 60),
@@ -63,12 +66,7 @@ class NextGenDashboardQueries:
         self._accounts = {account.label: account for account in accounts}
         self._clock = clock
 
-    async def _statuses(
-        self,
-    ) -> dict[str, tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]]:
-        run_ids = {label: f"nextgen:live:{label}" for label in self._accounts}
-        if not run_ids:
-            return {}
+        self._run_ids = {label: f"nextgen:live:{label}" for label in self._accounts}
         # Preserve one indexed LIMIT per account in a single database round trip.
         latest = union_all(
             *(
@@ -79,17 +77,22 @@ class NextGenDashboardQueries:
                 )
                 .order_by(StrategyRuntimeEventRow.occurred_at.desc())
                 .limit(1)
-                for run_id in run_ids.values()
+                for run_id in self._run_ids.values()
             )
         )
+        self._latest_status = select(StrategyRuntimeEventRow).from_statement(latest)
+
+    async def _statuses(
+        self,
+    ) -> dict[str, tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]]:
+        if not self._run_ids:
+            return {}
         async with self._sessions() as session:
-            rows = await session.scalars(
-                select(StrategyRuntimeEventRow).from_statement(latest)
-            )
+            rows = await session.scalars(self._latest_status)
             by_run = {row.run_id: row for row in rows}
         return {
             label: self._status(label, by_run.get(run_id))
-            for label, run_id in run_ids.items()
+            for label, run_id in self._run_ids.items()
         }
 
     def _status(
@@ -369,73 +372,79 @@ class NextGenDashboardQueries:
                     .limit(200)
                 )
             ).all()
-            exit_batch_ids = {
-                row.batch_id for row in orders if self._is_exit_order(row)
+            filled_orders = [row for row in orders if row.filled_quantity > 0]
+            exits = [row for row in filled_orders if self._is_exit_order(row)]
+            # Only market exits need previous limit orders to explain the path.
+            market_exit_ids = {
+                row.batch_id for row in exits if row.order_type == "MARKET"
             }
-            if exit_batch_ids:
+            if market_exit_ids:
                 exit_order_history = (
                     await session.scalars(
                         select(LiveOrderRow).where(
                             LiveOrderRow.environment == "live",
                             LiveOrderRow.account_label == label,
-                            LiveOrderRow.batch_id.in_(exit_batch_ids),
+                            LiveOrderRow.batch_id.in_(market_exit_ids),
+                            LiveOrderRow.order_type == "LIMIT",
+                            LiveOrderRow.status.in_(_UNFILLED_LIMIT_STATUSES),
                         )
                     )
                 ).all()
             else:
                 exit_order_history = []
-            order_keys = [
+            order_keys = {
                 (row.symbol, str(row.exchange_order_id))
-                for row in orders
+                for row in filled_orders
                 if row.exchange_order_id is not None
-            ]
-            fill_totals = (
-                (
-                    await session.execute(
-                        select(
-                            AccountFillEventRow.symbol,
-                            AccountFillEventRow.order_id,
-                            AccountFillEventRow.fee_asset,
-                            func.sum(AccountFillEventRow.quantity).label("quantity"),
-                            func.sum(
-                                AccountFillEventRow.price * AccountFillEventRow.quantity
-                            ).label("notional"),
-                            func.sum(AccountFillEventRow.fee).label("fee"),
-                            func.sum(AccountFillEventRow.realized_pnl).label(
-                                "realized_pnl"
-                            ),
-                            func.max(AccountFillEventRow.trade_at).label("trade_at"),
-                        )
+            }
+            fill_totals: Sequence[RowMapping] = ()
+            if order_keys:
+                symbols, order_ids = zip(*order_keys, strict=True)
+                keys = (
+                    func.unnest(
+                        bindparam("symbols", symbols, type_=ARRAY(String)),
+                        bindparam("order_ids", order_ids, type_=ARRAY(String)),
+                    )
+                    .table_valued(column("symbol", String), column("order_id", String))
+                    .render_derived(name="order_keys")
+                )
+                fill = AccountFillEventRow
+                statement = (
+                    select(
+                        fill.symbol,
+                        fill.order_id,
+                        fill.fee_asset,
+                        func.sum(fill.quantity).label("quantity"),
+                        func.sum(fill.price * fill.quantity).label("notional"),
+                        func.sum(fill.fee).label("fee"),
+                        func.sum(fill.realized_pnl).label("realized_pnl"),
+                        func.max(fill.trade_at).label("trade_at"),
+                    )
+                    .join(
+                        keys,
+                        (fill.symbol == keys.c.symbol)
+                        & (fill.order_id == keys.c.order_id),
+                    )
+                    .where(fill.environment == "live", fill.account_label == label)
+                    .group_by(fill.symbol, fill.order_id, fill.fee_asset)
+                )
+                fill_totals = (await session.execute(statement)).mappings().all()
+            exit_events: Sequence[StrategyRuntimeEventRow] = ()
+            if exits:
+                exit_events = (
+                    await session.scalars(
+                        select(StrategyRuntimeEventRow)
                         .where(
-                            AccountFillEventRow.environment == "live",
-                            AccountFillEventRow.account_label == label,
-                            tuple_(
-                                AccountFillEventRow.symbol, AccountFillEventRow.order_id
-                            ).in_(order_keys),
+                            StrategyRuntimeEventRow.run_id == f"nextgen:live:{label}",
+                            StrategyRuntimeEventRow.event_type
+                            == "nextgen_exit_decision",
+                            StrategyRuntimeEventRow.details["batch_id"].astext.in_(
+                                {row.batch_id for row in exits}
+                            ),
                         )
-                        .group_by(
-                            AccountFillEventRow.symbol,
-                            AccountFillEventRow.order_id,
-                            AccountFillEventRow.fee_asset,
-                        )
+                        .order_by(StrategyRuntimeEventRow.occurred_at)
                     )
-                )
-                .mappings()
-                .all()
-            )
-            exit_events = (
-                await session.scalars(
-                    select(StrategyRuntimeEventRow)
-                    .where(
-                        StrategyRuntimeEventRow.run_id == f"nextgen:live:{label}",
-                        StrategyRuntimeEventRow.event_type == "nextgen_exit_decision",
-                        StrategyRuntimeEventRow.details["batch_id"].astext.in_(
-                            {row.batch_id for row in orders}
-                        ),
-                    )
-                    .order_by(StrategyRuntimeEventRow.occurred_at)
-                )
-            ).all()
+                ).all()
             # The live order list must not depend on the history-page limit.
             open_orders = (
                 await session.scalars(
@@ -446,34 +455,33 @@ class NextGenDashboardQueries:
                     )
                 )
             ).all()
-            market_state_cutoff = self._clock()
-            marks = (
-                await session.scalars(
-                    select(RuntimeMarketState15sRow)
-                    .distinct(
-                        RuntimeMarketState15sRow.symbol,
+            mark_symbols = {batch.symbol for batch in batches} | {
+                position["symbol"] for position in exchange_position_snapshots
+            }
+            marks: Sequence[RuntimeMarketState15sRow] = ()
+            if mark_symbols:
+                market_state_cutoff = self._clock()
+                marks = (
+                    await session.scalars(
+                        select(RuntimeMarketState15sRow)
+                        .distinct(
+                            RuntimeMarketState15sRow.symbol,
+                        )
+                        .where(
+                            RuntimeMarketState15sRow.environment == "research",
+                            RuntimeMarketState15sRow.symbol.in_(mark_symbols),
+                            RuntimeMarketState15sRow.bucket_end <= market_state_cutoff,
+                            RuntimeMarketState15sRow.bucket_end
+                            >= market_state_cutoff - timedelta(seconds=60),
+                            RuntimeMarketState15sRow.bucket_start
+                            >= market_state_cutoff - timedelta(seconds=75),
+                        )
+                        .order_by(
+                            RuntimeMarketState15sRow.symbol,
+                            RuntimeMarketState15sRow.bucket_end.desc(),
+                        )
                     )
-                    .where(
-                        RuntimeMarketState15sRow.environment == "research",
-                        RuntimeMarketState15sRow.symbol.in_(
-                            {batch.symbol for batch in batches}
-                            | {
-                                position["symbol"]
-                                for position in exchange_position_snapshots
-                            }
-                        ),
-                        RuntimeMarketState15sRow.bucket_end <= market_state_cutoff,
-                        RuntimeMarketState15sRow.bucket_end
-                        >= market_state_cutoff - timedelta(seconds=60),
-                        RuntimeMarketState15sRow.bucket_start
-                        >= market_state_cutoff - timedelta(seconds=75),
-                    )
-                    .order_by(
-                        RuntimeMarketState15sRow.symbol,
-                        RuntimeMarketState15sRow.bucket_end.desc(),
-                    )
-                )
-            ).all()
+                ).all()
             signals = (
                 await session.scalars(
                     select(StrategyRuntimeEventRow)
@@ -485,10 +493,10 @@ class NextGenDashboardQueries:
                     .limit(30)
                 )
             ).all()
-        fills_by_order: dict[tuple[str, str], list[Any]] = {}
-        for fill in fill_totals:
-            fills_by_order.setdefault((fill["symbol"], fill["order_id"]), []).append(
-                fill
+        fills_by_order: dict[tuple[str, str], list[RowMapping]] = {}
+        for total in fill_totals:
+            fills_by_order.setdefault((total["symbol"], total["order_id"]), []).append(
+                total
             )
         exit_reasons: dict[str, list[tuple[datetime, str]]] = {}
         for row in exit_events:
@@ -503,9 +511,7 @@ class NextGenDashboardQueries:
                     history_order
                 )
         trade_rows: list[dict[str, Any]] = []
-        for order in orders:
-            if order.filled_quantity <= 0:
-                continue
+        for order in filled_orders:
             detail = fills_by_order.get(
                 (order.symbol, str(order.exchange_order_id)), []
             )
@@ -766,7 +772,7 @@ class NextGenDashboardQueries:
                     for previous in batch_orders
                     if previous.order_type == "LIMIT"
                     and previous.created_at < order.created_at
-                    and previous.status in {"CANCELED", "EXPIRED", "REJECTED"}
+                    and previous.status in _UNFILLED_LIMIT_STATUSES
                 ),
                 key=lambda previous: previous.created_at,
                 default=None,

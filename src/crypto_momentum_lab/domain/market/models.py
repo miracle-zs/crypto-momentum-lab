@@ -356,10 +356,11 @@ class MarketState15s:
         fallback used by the research event studies.
         """
 
-        for price in (self.close_price, self.midpoint, self.mark_price):
-            if price is not None:
-                return price
-        return None
+        if self.close_price is not None:
+            return self.close_price
+        if self.midpoint is not None:
+            return self.midpoint
+        return self.mark_price
 
     def __post_init__(self) -> None:
         if not _is_aware(self.bucket_start):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import UserDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from crypto_momentum_lab.live_rollout.scheduled_risk_window import (
     ScheduledRiskWindowConfig,
 )
 from crypto_momentum_lab.next_gen.models import (
+    TERMINAL_ORDER_STATUSES,
     Order,
     OrderStatus,
     PositionBatch,
@@ -45,6 +47,25 @@ class AccountSnapshot:
     hedge_mode: bool | None = None
 
 
+class PositionBatches(UserDict[str, PositionBatch]):
+    """Keep closed batches addressable for late fills, outside position scans."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open_positions: dict[str, PositionBatch] = {}
+
+    def __setitem__(self, key: str, batch: PositionBatch) -> None:
+        self.data[key] = batch
+        if batch.quantity > 0:
+            self.open_positions[key] = batch
+        else:
+            self.open_positions.pop(key, None)
+
+    def __delitem__(self, key: str) -> None:
+        del self.data[key]
+        self.open_positions.pop(key, None)
+
+
 class AccountState:
     """单向、原子、显式的内存状态中枢 (开平仓锁分离 + 异步直写)"""
 
@@ -63,11 +84,13 @@ class AccountState:
         self._ws_client: Any = None
 
         self.orders: dict[str, Order] = {}
+        self.unsettled_orders: dict[str, Order] = {}
+        self.orders_by_batch: dict[str, dict[str, Order]] = {}
         # 开仓锁: (account_label, symbol, position_side) -> client_order_id
         self.active_entry_orders: dict[tuple[str, str, str], str] = {}
         # 平仓锁: (account_label, batch_id) -> client_order_id (与开仓锁完全解耦!)
         self.active_exit_orders: dict[tuple[str, str], str] = {}
-        self.batches: dict[str, PositionBatch] = {}
+        self.batches = PositionBatches()
 
         self.wallet_balances: dict[str, Decimal] = {}
         self.exchange_positions: dict[tuple[str, str], PositionSnapshot] = {}
@@ -97,12 +120,26 @@ class AccountState:
         self.daily_pnl_ready = False
         self.income_cutoff: datetime | None = None
 
+    def register_order(self, order: Order) -> None:
+        """Keep historical fills by ID and batch, including startup reloads."""
+        key = order.client_order_id
+        self.orders[key] = order
+        self.orders_by_batch.setdefault(order.batch_id, {})[key] = order
+        if order.is_terminal:
+            self.unsettled_orders.pop(key, None)
+        else:
+            self.unsettled_orders[key] = order
+
     @property
     def active_symbols(self) -> frozenset[str]:
         """Symbols with an open position or an unconfirmed order."""
         return frozenset(
-            {batch.symbol for batch in self.batches.values() if batch.quantity > 0}
-            | {order.symbol for order in self.orders.values() if not order.is_terminal}
+            {batch.symbol for batch in self.batches.open_positions.values()}
+            | {
+                order.symbol
+                for order in self.unsettled_orders.values()
+                if order.status not in TERMINAL_ORDER_STATUSES
+            }
         )
 
     def _notify_active_symbols_changed(self) -> None:
@@ -120,6 +157,13 @@ class AccountState:
         self.system_mode = mode
         log.info("system_mode_changed", mode=mode.name, account=self.account_label)
 
+    def has_reconciling_order(self) -> bool:
+        reconciling = OrderStatus.RECONCILING
+        for order in self.unsettled_orders.values():
+            if order.status is reconciling:
+                return True
+        return False
+
     def recheck_system_mode(self) -> None:
         """外部条件恢复后，按仍未解决的安全阻断重新评估运行状态。"""
         if self.system_mode != SystemMode.DEGRADED:
@@ -131,10 +175,7 @@ class AccountState:
             or self.private_stream_gap
         ):
             return
-        has_in_doubt = any(
-            o.status == OrderStatus.RECONCILING for o in self.orders.values()
-        )
-        if not has_in_doubt:
+        if not self.has_reconciling_order():
             self.system_mode = SystemMode.RUNNING
             log.info("system_mode_restored_to_running", account=self.account_label)
 
@@ -152,11 +193,9 @@ class AccountState:
         if connected:
             self.recheck_system_mode()
         else:
-            if any(not order.is_terminal for order in self.orders.values()) or any(
-                batch.quantity > 0 for batch in self.batches.values()
-            ):
+            if self.unsettled_orders or self.batches.open_positions:
                 self.private_stream_gap = True
-                for order in self.orders.values():
+                for order in self.unsettled_orders.values():
                     if not order.is_terminal:
                         order.status = OrderStatus.RECONCILING
             if self.system_mode == SystemMode.RUNNING:
@@ -187,14 +226,11 @@ class AccountState:
             or self.scheduled_entry_blocked()
         ):
             return False
-        has_in_doubt = any(
-            o.status == OrderStatus.RECONCILING for o in self.orders.values()
-        )
         return (
             self.ws_connected
             and not self.has_unrecoverable_fault
-            and not has_in_doubt
             and not self.private_stream_gap
+            and not self.has_reconciling_order()
         )
 
     def scheduled_entry_blocked(self, now: datetime | None = None) -> bool:
@@ -217,7 +253,7 @@ class AccountState:
             o.status == OrderStatus.RECONCILING
             and o.symbol == symbol
             and o.position_side == position_side
-            for o in self.orders.values()
+            for o in self.unsettled_orders.values()
         )
         if (
             has_in_doubt
@@ -259,9 +295,7 @@ class AccountState:
         gross = Decimal("0")
         unrealized = Decimal("0")
         occupied_symbols = set()
-        for batch in self.batches.values():
-            if batch.quantity <= 0:
-                continue
+        for batch in self.batches.open_positions.values():
             price = prices.get(batch.symbol)
             if price is None:
                 return False
@@ -269,8 +303,11 @@ class AccountState:
             gross += batch.quantity * price
             direction = Decimal("1") if batch.position_side == "LONG" else Decimal("-1")
             unrealized += direction * (price - batch.entry_price) * batch.quantity
-        for order in self.orders.values():
-            if order.is_terminal or not order.client_order_id.startswith("e_"):
+        for order in self.unsettled_orders.values():
+            if (
+                order.status in TERMINAL_ORDER_STATUSES
+                or not order.client_order_id.startswith("e_")
+            ):
                 continue
             if order.client_order_id == exclude_order_id:
                 continue
@@ -301,6 +338,7 @@ class AccountState:
 
     def _release_active_order_lock(self, order: Order) -> None:
         """根据订单意图性质精确释放对应的锁"""
+        self.unsettled_orders.pop(order.client_order_id, None)
         is_exit = (order.position_side == "LONG" and order.side == "SELL") or (
             order.position_side == "SHORT" and order.side == "BUY"
         )
@@ -332,12 +370,7 @@ class AccountState:
             )
 
         side = "BUY" if position_side.upper() == "LONG" else "SELL"
-        # 统计当前 batch_id 已生成的订单数量作为 seq
-        existing_orders_for_batch = [
-            o for o in self.orders.values() if o.batch_id == batch_id
-        ]
-        seq = len(existing_orders_for_batch) + 1
-
+        seq = len(self.orders_by_batch.get(batch_id, {})) + 1
         client_order_id = generate_entry_order_id(batch_id, seq)
 
         order = Order(
@@ -354,7 +387,7 @@ class AccountState:
             status=OrderStatus.PENDING,
             entry_initial_limit_price=price if order_type == "LIMIT" else None,
         )
-        self.orders[client_order_id] = order
+        self.register_order(order)
         self.active_entry_orders[entry_key] = client_order_id
         self._notify_active_symbols_changed()
         return order
@@ -400,14 +433,18 @@ class AccountState:
             price=price,
             status=OrderStatus.PENDING,
         )
-        self.orders[client_order_id] = order
+        self.register_order(order)
         self.active_exit_orders[exit_key] = client_order_id
         self._notify_active_symbols_changed()
         return order
 
     def rollback_unsubmitted_order(self, order: Order) -> None:
         """预写库失败回滚：从 orders 移除未提交订单，释放锁，释放批次预留"""
-        self.orders.pop(order.client_order_id, None)
+        if self.orders.pop(order.client_order_id, None) is not None:
+            batch_orders = self.orders_by_batch[order.batch_id]
+            del batch_orders[order.client_order_id]
+            if not batch_orders:
+                del self.orders_by_batch[order.batch_id]
         self._release_active_order_lock(order)
         is_exit = (order.position_side == "LONG" and order.side == "SELL") or (
             order.position_side == "SHORT" and order.side == "BUY"
@@ -677,7 +714,6 @@ class AccountState:
                 entry_bar_time=trade_time or datetime.now(UTC),
                 status="ACTIVE",
             )
-            self.batches[order.batch_id] = batch
         elif batch and delta_qty > Decimal("0"):
             if is_exit:
                 if batch.position_side == "LONG":
@@ -713,6 +749,8 @@ class AccountState:
                     batch.entry_bar_time = trade_time or datetime.now(UTC)
             batch.updated_at = datetime.now(UTC)
 
+        if batch is not None and delta_qty > 0:
+            self.batches[order.batch_id] = batch
         self._notify_active_symbols_changed()
 
         # 异步直调持久化 2 张表 (支持 1 次微退避重试)

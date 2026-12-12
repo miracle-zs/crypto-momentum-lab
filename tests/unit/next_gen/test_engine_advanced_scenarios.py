@@ -280,6 +280,7 @@ async def test_late_entry_fill_reopens_closed_batch(account_state: AccountState)
         status="CLOSED",
     )
     account_state.batches[batch_id] = closed_batch
+    assert not account_state.batches.open_positions
 
     # Create an entry order for this batch
     entry_order = account_state.create_entry_order(
@@ -304,6 +305,8 @@ async def test_late_entry_fill_reopens_closed_batch(account_state: AccountState)
     )
 
     # 3. Assert the closed batch was reopened to ACTIVE with non-zero quantity
+    assert account_state.batches.open_positions[batch_id] is closed_batch
+    assert account_state.active_symbols == {"BTCUSDT"}
     batch = account_state.batches[batch_id]
     assert batch.status == "ACTIVE"
     assert batch.quantity == Decimal("0.5")

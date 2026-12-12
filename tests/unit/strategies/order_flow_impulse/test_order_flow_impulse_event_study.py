@@ -256,6 +256,37 @@ def test_volume_scan_bound_preserves_legacy_events(
             )
             expected = find_order_flow_impulses(states, config)
         assert actual == expected
+        for index in (138, 139, 147, 185, 189):
+            timestamp = rising[index].bucket_start
+            assert find_order_flow_impulses(
+                states, config, detected_at=timestamp
+            ) == tuple(event for event in expected if event.detected_at == timestamp)
+
+
+def test_single_bucket_detection_only_checks_requested_trigger(monkeypatch):
+    config = replace(_config(), cooldown_buckets=0)
+    states = tuple(
+        _state(i, Decimal("100"), notional=Decimal("100")) for i in range(20)
+    ) + tuple(
+        _state(i, Decimal(80 + i), notional=Decimal("300"), buy=Decimal("250"))
+        for i in range(20, 23)
+    )
+    expected = find_order_flow_impulses(states, config)
+    assert [event.detected_at for event in expected] == [
+        states[21].bucket_start, states[22].bucket_start
+    ]
+    calls = []
+    candidate_at = event_study._candidate_at
+
+    def record_candidate(states, index, config):
+        calls.append(index)
+        return candidate_at(states, index, config)
+
+    monkeypatch.setattr(event_study, "_candidate_at", record_candidate)
+    assert find_order_flow_impulses(
+        reversed(states), config, detected_at=states[-1].bucket_start
+    ) == (expected[-1],)
+    assert calls == [22]
 
 
 def _config() -> OrderFlowImpulseConfig:

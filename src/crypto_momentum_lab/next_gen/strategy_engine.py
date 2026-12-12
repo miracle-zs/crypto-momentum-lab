@@ -51,7 +51,7 @@ class MomentumStrategyEngine:
         self.symbol_rules = symbol_rules
         self.quote_volume_provider: QuoteVolume24hProvider | None = None
         self.market_connected = False
-        self.market_data_observation: dict[str, Any] | None = None
+        self._last_observation: tuple[datetime, datetime] | None = None
         self.latest_prices = state.latest_prices
         self._latest_market_states: dict[str, MarketState15s] = {}
         self.entry_sizer = entry_sizer or EntrySizer(
@@ -78,6 +78,17 @@ class MomentumStrategyEngine:
             config=_live_strategy_config(inputs.profile),
             identity=identity,
         )
+
+    @property
+    def market_data_observation(self) -> dict[str, str | float] | None:
+        if self._last_observation is None:
+            return None
+        bucket_end, received_at = self._last_observation
+        return {
+            "bucket_end": bucket_end.isoformat(),
+            "received_at": received_at.isoformat(),
+            "delay_ms": max(0.0, (received_at - bucket_end).total_seconds() * 1000),
+        }
 
     @property
     def is_ready(self) -> bool:
@@ -134,8 +145,8 @@ class MomentumStrategyEngine:
             self.runtime.warm_market_state(market_state)
             self._last_state_at[market_state.symbol] = market_state.bucket_end
             self._latest_market_states[market_state.symbol] = market_state
-            if market_state.effective_price is not None:
-                self.latest_prices[market_state.symbol] = market_state.effective_price
+            if (price := market_state.effective_price) is not None:
+                self.latest_prices[market_state.symbol] = price
 
     async def on_market_state(self, market_state: MarketState15s) -> list[str]:
         if market_state.environment != self.market_environment:
@@ -159,20 +170,14 @@ class MomentumStrategyEngine:
             self.runtime.reset_symbol(symbol)
         self._last_state_at[symbol] = market_state.bucket_end
         self._latest_market_states[symbol] = market_state
-        if market_state.effective_price is not None:
-            self.latest_prices[symbol] = market_state.effective_price
+        if (price := market_state.effective_price) is not None:
+            self.latest_prices[symbol] = price
         decision = self.runtime.on_market_state(market_state)
         now = datetime.now(UTC)
         age = (now - market_state.bucket_end).total_seconds()
         if age < -5 or age > 45:
             return []
-        self.market_data_observation = {
-            "bucket_end": market_state.bucket_end.isoformat(),
-            "received_at": received_at.isoformat(),
-            "delay_ms": max(
-                0.0, (received_at - market_state.bucket_end).total_seconds() * 1000
-            ),
-        }
+        self._last_observation = (market_state.bucket_end, received_at)
         if not self.market_connected:
             return []
         repository = self.state.db
@@ -363,7 +368,7 @@ class MomentumStrategyEngine:
             # A batch that has started exiting no longer consumes this allowance.
             batches = [
                 b
-                for b in self.state.batches.values()
+                for b in self.state.batches.open_positions.values()
                 if b.symbol == symbol
                 and b.status != "CLOSED"
                 and b.quantity > 0
@@ -374,14 +379,20 @@ class MomentumStrategyEngine:
                 batch_ids = {b.batch_id for b in batches}
                 entries = [
                     order
-                    for order in self.state.orders.values()
+                    for order in self.state.unsettled_orders.values()
                     if order.symbol == symbol
                     and order.client_order_id.startswith("e_")
-                    and (
-                        (order.batch_id in batch_ids and order.filled_qty > 0)
-                        or not order.is_terminal
-                    )
+                    and not order.is_terminal
                 ]
+                entries.extend(
+                    order
+                    for batch_id in batch_ids
+                    for order in self.state.orders_by_batch.get(batch_id, {}).values()
+                    if order.symbol == symbol
+                    and order.client_order_id.startswith("e_")
+                    and order.is_terminal
+                    and order.filled_qty > 0
+                )
                 if not batch_ids.issubset({order.batch_id for order in entries}):
                     result["rejection_reason"] = "entry_concurrency_unproven"
                     continue

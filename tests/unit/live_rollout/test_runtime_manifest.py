@@ -42,11 +42,12 @@ def test_checked_in_live_runtime_manifest_resolves_account_identity() -> None:
     for label in ("primary", "account-2", "account-3", "account-4"):
         account = manifest.account(label)
         assert account.strategy_inputs.profile == expected_profile
+        assert account.strategy_inputs.entry_limit_reprice_after_seconds == 180
         assert account.execution_inputs.candle_grace_bars == 1
         assert account.execution_inputs.candle_grace_profit_pct == Decimal("0.002")
         assert account.execution_inputs.max_concurrency_per_symbol == 1
         assert account.strategy_config_hash == (
-            "050d7934a4a375db60edd560352a5090109deb57f37fcf90e60b96f69720bf20"
+            "fb592efe196efb11fa362a2cf09c2d45863aa9e9405e9e62df0cfdcbc69f6259"
         )
 
 

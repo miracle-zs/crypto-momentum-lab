@@ -10,7 +10,19 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 import structlog
-from sqlalchemy import Integer, String, column, insert, select, text, true, values
+from sqlalchemy import (
+    ColumnElement,
+    String,
+    any_,
+    bindparam,
+    column,
+    func,
+    insert,
+    select,
+    text,
+    true,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -19,7 +31,11 @@ from sqlalchemy.orm import aliased
 from crypto_momentum_lab.domain.account.models import AccountFillEvent
 from crypto_momentum_lab.domain.market.models import MarketState15s
 from crypto_momentum_lab.domain.risk.models import RiskConfigSnapshot
-from crypto_momentum_lab.next_gen.db_models import OPEN_ORDER, LiveOrderRow
+from crypto_momentum_lab.next_gen.db_models import (
+    OPEN_ORDER,
+    LiveOrderRow,
+    LivePositionBatchRow,
+)
 from crypto_momentum_lab.next_gen.models import Order, OrderStatus, PositionBatch
 from crypto_momentum_lab.next_gen.sizing import EntrySizingSnapshot
 from crypto_momentum_lab.persistence.postgres.models import (
@@ -104,7 +120,11 @@ class TradingRepositoryProtocol(Protocol):
         self, environment: str, account_label: str, batch_id: str
     ) -> PositionBatch | None: ...
     async def async_get_active_batches(
-        self, environment: str, account_label: str
+        self,
+        environment: str,
+        account_label: str,
+        *,
+        include_batch_ids: frozenset[str] = frozenset(),
     ) -> list[PositionBatch]: ...
     async def async_get_recent_orders(
         self, environment: str, account_label: str, limit: int = 50
@@ -112,8 +132,8 @@ class TradingRepositoryProtocol(Protocol):
     async def async_get_active_orders(
         self, environment: str, account_label: str
     ) -> list[Order]: ...
-    async def async_get_batch_orders(
-        self, environment: str, account_label: str, batch_id: str
+    async def async_get_orders_for_batches(
+        self, environment: str, account_label: str, batch_ids: frozenset[str]
     ) -> list[Order]: ...
     async def async_save_runtime_status(
         self,
@@ -258,14 +278,18 @@ class InMemoryTradingRepository:
         return self.get_batch(environment, account_label, batch_id)
 
     async def async_get_active_batches(
-        self, environment: str, account_label: str
+        self,
+        environment: str,
+        account_label: str,
+        *,
+        include_batch_ids: frozenset[str] = frozenset(),
     ) -> list[PositionBatch]:
         return [
             b
             for (env, acc, _), b in self.batches.items()
             if env == environment
             and acc == account_label
-            and b.status in ("ACTIVE", "EXITING")
+            and (b.status in ("ACTIVE", "EXITING") or b.batch_id in include_batch_ids)
         ]
 
     async def async_get_recent_orders(
@@ -354,15 +378,15 @@ class InMemoryTradingRepository:
             and not o.is_terminal
         ]
 
-    async def async_get_batch_orders(
-        self, environment: str, account_label: str, batch_id: str
+    async def async_get_orders_for_batches(
+        self, environment: str, account_label: str, batch_ids: frozenset[str]
     ) -> list[Order]:
         return [
             deepcopy(o)
             for o in self.orders.values()
             if o.environment == environment
             and o.account_label == account_label
-            and o.batch_id == batch_id
+            and o.batch_id in batch_ids
         ]
 
 
@@ -420,12 +444,19 @@ class PostgresTradingRepository:
             await conn.execute(statement)
 
     async def _load_orders(
-        self, environment: str, account_label: str, *, batch_id: str | None = None
+        self,
+        environment: str,
+        account_label: str,
+        *,
+        batch_ids: frozenset[str] | None = None,
     ) -> list[Order]:
         statement = select(LiveOrderRow).where(
             LiveOrderRow.environment == environment,
             LiveOrderRow.account_label == account_label,
-            LiveOrderRow.batch_id == batch_id if batch_id is not None else OPEN_ORDER,
+            LiveOrderRow.batch_id
+            == any_(bindparam("ids", list(batch_ids), type_=ARRAY(String)))
+            if batch_ids is not None
+            else OPEN_ORDER,
         )
         async with self._engine.connect() as conn:
             result = await conn.execute(statement)
@@ -436,10 +467,10 @@ class PostgresTradingRepository:
     ) -> list[Order]:
         return await self._load_orders(environment, account_label)
 
-    async def async_get_batch_orders(
-        self, environment: str, account_label: str, batch_id: str
+    async def async_get_orders_for_batches(
+        self, environment: str, account_label: str, batch_ids: frozenset[str]
     ) -> list[Order]:
-        return await self._load_orders(environment, account_label, batch_id=batch_id)
+        return await self._load_orders(environment, account_label, batch_ids=batch_ids)
 
     @asynccontextmanager
     async def acquire_dedicated_advisory_lock(
@@ -475,8 +506,8 @@ class PostgresTradingRepository:
                 except Exception as e:
                     log.warning("advisory_unlock_error", key=lock_key, err=str(e))
 
-    async def _save_order(self, conn: Any, order: Order) -> None:
-        sql = """
+    _UPSERT_ORDER = text(
+        """
         INSERT INTO live_orders (
             environment, account_label, client_order_id, exchange_order_id,
             batch_id, symbol, side, position_side, order_type,
@@ -519,6 +550,9 @@ class PostgresTradingRepository:
             END,
             updated_at = EXCLUDED.updated_at;
         """
+    )
+
+    async def _save_order(self, conn: Any, order: Order) -> None:
         params = {
             "environment": order.environment,
             "account_label": order.account_label,
@@ -539,10 +573,10 @@ class PostgresTradingRepository:
             "updated_at": order.updated_at,
             "entry_reprice_attempted_at": order.entry_reprice_attempted_at,
         }
-        await conn.execute(text(sql), params)
+        await conn.execute(self._UPSERT_ORDER, params)
 
-    async def _save_batch(self, conn: Any, batch: PositionBatch) -> None:
-        sql = """
+    _UPSERT_BATCH = text(
+        """
         INSERT INTO live_position_batches (
             environment, account_label, batch_id, symbol,
             position_side, quantity, entry_price, entry_bar_time,
@@ -569,6 +603,9 @@ class PostgresTradingRepository:
             updated_at = EXCLUDED.updated_at
         WHERE EXCLUDED.updated_at >= live_position_batches.updated_at;
         """
+    )
+
+    async def _save_batch(self, conn: Any, batch: PositionBatch) -> None:
         params = {
             "environment": batch.environment,
             "account_label": batch.account_label,
@@ -584,7 +621,7 @@ class PostgresTradingRepository:
             "exiting_quantity": batch.exiting_quantity,
             "updated_at": batch.updated_at,
         }
-        await conn.execute(text(sql), params)
+        await conn.execute(self._UPSERT_BATCH, params)
 
     async def async_save_order(self, order: Order) -> None:
         """初始发单落库 (INSERT ... ON CONFLICT DO UPDATE)"""
@@ -634,23 +671,31 @@ class PostgresTradingRepository:
             return _batch_from_row(row)
 
     async def async_get_active_batches(
-        self, environment: str, account_label: str
+        self,
+        environment: str,
+        account_label: str,
+        *,
+        include_batch_ids: frozenset[str] = frozenset(),
     ) -> list[PositionBatch]:
-        sql = """
-        SELECT environment, account_label, batch_id, symbol, position_side,
-               quantity, entry_price, entry_bar_time, exit_order_submitted_at,
-               status, realized_pnl, exiting_quantity, updated_at
-        FROM live_position_batches
-        WHERE environment = :env AND account_label = :acc
-          AND status IN ('ACTIVE', 'EXITING')
-        ORDER BY entry_bar_time ASC;
-        """
-        async with self._engine.connect() as conn:
-            res = await conn.execute(
-                text(sql), {"env": environment, "acc": account_label}
+        batch = LivePositionBatchRow
+        selected: ColumnElement[bool] = batch.status.in_(("ACTIVE", "EXITING"))
+        if include_batch_ids:
+            selected = selected | (
+                batch.batch_id
+                == any_(bindparam("ids", list(include_batch_ids), type_=ARRAY(String)))
             )
-            rows = res.mappings().all()
-            return [_batch_from_row(row) for row in rows]
+        statement = (
+            select(batch)
+            .where(
+                batch.environment == environment,
+                batch.account_label == account_label,
+                selected,
+            )
+            .order_by(batch.entry_bar_time)
+        )
+        async with self._engine.connect() as conn:
+            result = await conn.execute(statement)
+            return [_batch_from_row(row) for row in result.mappings()]
 
     async def async_get_active_position_symbols(
         self, environment: str
@@ -688,6 +733,31 @@ class PostgresTradingRepository:
             rows = res.mappings().all()
             return [_order_from_row(row) for row in rows]
 
+    _INSERT_RUNTIME_EVENT = insert(StrategyRuntimeEventRow)
+
+    async def _save_runtime_event(
+        self,
+        environment: str,
+        account_label: str,
+        observed_at: datetime,
+        payload: dict[str, object],
+        event_type: str,
+        symbol: str | None,
+    ) -> None:
+        async with self._engine.begin() as connection:
+            await connection.execute(
+                self._INSERT_RUNTIME_EVENT,
+                {
+                    "event_id": str(uuid4()),
+                    "run_id": f"nextgen:{environment}:{account_label}",
+                    "event_type": event_type,
+                    "occurred_at": observed_at,
+                    "symbol": symbol,
+                    "bucket_start": None,
+                    "details": payload,
+                },
+            )
+
     async def async_save_runtime_status(
         self,
         environment: str,
@@ -695,18 +765,14 @@ class PostgresTradingRepository:
         observed_at: datetime,
         payload: dict[str, Any],
     ) -> None:
-        async with self._engine.begin() as connection:
-            await connection.execute(
-                insert(StrategyRuntimeEventRow).values(
-                    event_id=str(uuid4()),
-                    run_id=f"nextgen:{environment}:{account_label}",
-                    event_type="nextgen_runtime_status",
-                    occurred_at=observed_at,
-                    symbol=None,
-                    bucket_start=None,
-                    details=payload,
-                )
-            )
+        await self._save_runtime_event(
+            environment,
+            account_label,
+            observed_at,
+            payload,
+            "nextgen_runtime_status",
+            None,
+        )
 
     async def async_save_entry_signal(
         self,
@@ -715,18 +781,14 @@ class PostgresTradingRepository:
         observed_at: datetime,
         payload: dict[str, Any],
     ) -> None:
-        async with self._engine.begin() as connection:
-            await connection.execute(
-                insert(StrategyRuntimeEventRow).values(
-                    event_id=str(uuid4()),
-                    run_id=f"nextgen:{environment}:{account_label}",
-                    event_type="nextgen_entry_signal",
-                    occurred_at=observed_at,
-                    symbol=payload["symbol"],
-                    bucket_start=None,
-                    details=payload,
-                )
-            )
+        await self._save_runtime_event(
+            environment,
+            account_label,
+            observed_at,
+            payload,
+            "nextgen_entry_signal",
+            payload["symbol"],
+        )
 
     async def async_save_exit_decision(
         self,
@@ -735,18 +797,14 @@ class PostgresTradingRepository:
         observed_at: datetime,
         payload: dict[str, Any],
     ) -> None:
-        async with self._engine.begin() as connection:
-            await connection.execute(
-                insert(StrategyRuntimeEventRow).values(
-                    event_id=str(uuid4()),
-                    run_id=f"nextgen:{environment}:{account_label}",
-                    event_type="nextgen_exit_decision",
-                    occurred_at=observed_at,
-                    symbol=payload["symbol"],
-                    bucket_start=None,
-                    details=payload,
-                )
-            )
+        await self._save_runtime_event(
+            environment,
+            account_label,
+            observed_at,
+            payload,
+            "nextgen_exit_decision",
+            payload["symbol"],
+        )
 
     async def async_has_active_halt(self, environment: str, account_label: str) -> bool:
         async with async_sessionmaker(self._engine)() as session:
@@ -795,11 +853,11 @@ class PostgresTradingRepository:
     ) -> list[MarketState15s]:
         if not symbols:
             return []
-        requested = values(
-            column("symbol", String),
-            column("ordinal", Integer),
-            name="requested_symbols",
-        ).data([(symbol, ordinal) for ordinal, symbol in enumerate(symbols)])
+        requested = (
+            func.unnest(bindparam("symbols", symbols, type_=ARRAY(String)))
+            .table_valued(column("symbol", String), with_ordinality="ordinal")
+            .render_derived(name="requested_symbols")
+        )
         # Keep one index-backed top-N lookup per symbol inside a single statement.
         # A window over all history would scan far more rows than warmup needs.
         latest = (

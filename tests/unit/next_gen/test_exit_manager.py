@@ -887,3 +887,25 @@ async def test_exit_business_rejection_keeps_limit_decision_without_degrade(
     assert batch.batch_id in manager._pending_exits
     assert batch.batch_id in manager._rejected_exit_until
     assert state.batches[batch.batch_id].quantity == Decimal("1")
+
+
+@pytest.mark.asyncio
+async def test_exit_evaluation_cleans_closed_batch_retries_without_scanning_history(
+    exit_setup, monkeypatch
+):
+    state, _, rest, manager = exit_setup
+    now = datetime.now(UTC)
+    for key in ("a", "b"):
+        state.batches[key] = PositionBatch(
+            "live", "a1", key, "BTCUSDT", "LONG",
+            Decimal("0"), Decimal("100"), now, "CLOSED",
+        )
+        manager._pending_exits[key] = (None, 0, True)
+        manager._rejected_exit_until[key] = now
+    monkeypatch.setattr(state.batches, "values", lambda: pytest.fail("history scan"))
+    assert manager.evaluate_active_batches(recovered_batch_id="a") == []
+    assert set(manager._pending_exits) == set(manager._rejected_exit_until) == {"b"}
+    assert manager.evaluate_active_batches() == []
+    assert not manager._pending_exits
+    assert not manager._rejected_exit_until
+    rest.post_order.assert_not_awaited()

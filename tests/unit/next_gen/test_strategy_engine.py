@@ -378,3 +378,30 @@ async def test_exchange_entry_rejection_is_recorded_and_cools_down(strategy_setu
     reason = next(iter(candidate_results.values()))["rejection_reason"]
     assert "exchange_reject:-2010" in reason
     assert ("BTCUSDT", "LONG") in strategy._rejected_entry_until
+
+
+@pytest.mark.asyncio
+async def test_entry_signal_does_not_scan_historical_orders(strategy_setup):
+    state, _, rest, _, strategy, last = strategy_setup
+    previous = state.create_entry_order(
+        "BTCUSDT", "LONG", Decimal("1"), Decimal("100"), "old"
+    )
+    state.mark_order_rejected(previous.client_order_id)
+
+    class OrdersById(dict):
+        def values(self):
+            raise AssertionError("Signal processing scanned historical orders")
+
+    state.orders = OrdersById(state.orders)
+    state._on_active_symbols_change = lambda symbols: None
+    strategy.account_config = replace(
+        strategy.account_config,
+        execution_inputs=replace(
+            strategy.account_config.execution_inputs, max_concurrency_per_symbol=2
+        ),
+    )
+    rest.post_order.return_value = {"orderId": 123}
+    result = await strategy.on_market_state(last)
+    assert len(result) == 1
+    assert list(state.unsettled_orders) == result
+    rest.post_order.assert_awaited_once()

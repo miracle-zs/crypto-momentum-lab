@@ -4,10 +4,13 @@ from collections.abc import Mapping
 from dataclasses import fields
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 
 from crypto_momentum_lab.domain.market.models import MarketState15s
 
 _STATE_FIELDS = tuple(field.name for field in fields(MarketState15s))
+# Symbols in the same Hub batch share the bucket timestamps.
+_parse_timestamp = lru_cache(maxsize=128)(datetime.fromisoformat)
 
 
 class MarketStateCodecError(ValueError):
@@ -107,7 +110,7 @@ def _require_datetime(payload: Mapping[str, object], name: str) -> datetime:
     if not isinstance(value, str):
         raise MarketStateCodecError(f"{name} must be an ISO timestamp")
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = _parse_timestamp(value)
     except ValueError as cause:
         raise MarketStateCodecError(f"{name} is not a valid timestamp") from cause
     if parsed.tzinfo is None or parsed.utcoffset() is None:
@@ -126,10 +129,12 @@ def _optional_datetime(
 
 def _require_decimal(payload: Mapping[str, object], name: str) -> Decimal:
     value = payload.get(name)
-    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-        raise MarketStateCodecError(f"{name} must be numeric")
     try:
-        return Decimal(value if isinstance(value, str) else str(value))
+        if isinstance(value, str):
+            return Decimal(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return Decimal(str(value))
+        raise MarketStateCodecError(f"{name} must be numeric")
     except InvalidOperation as cause:
         raise MarketStateCodecError(f"{name} is not numeric") from cause
 

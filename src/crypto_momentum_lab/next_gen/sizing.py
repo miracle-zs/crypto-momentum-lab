@@ -79,8 +79,8 @@ class EntrySizer:
         state = self._state
         return (
             not state.exchange_positions
-            and not any(batch.quantity > 0 for batch in state.batches.values())
-            and not any(not order.is_terminal for order in state.orders.values())
+            and not state.batches.open_positions
+            and not state.unsettled_orders
         )
 
     async def refresh(self, now: datetime) -> None:

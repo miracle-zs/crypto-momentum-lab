@@ -166,6 +166,7 @@ def test_cli_drain_live_flow_cancels_and_sweeps(db_engine) -> None:
         "symbol": old_order.symbol,
         "side": old_order.side,
         "positionSide": old_order.position_side,
+        "price": str(old_order.price),
         "status": "NEW",
         "executedQty": "0",
         "avgPrice": "0",

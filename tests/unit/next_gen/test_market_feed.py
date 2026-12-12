@@ -205,3 +205,32 @@ async def test_unexpected_state_handler_error_reconnects_market_feed() -> None:
 
     assert connector_calls == 2
     assert feed.is_connected is False
+
+
+@pytest.mark.asyncio
+async def test_shared_bucket_preserves_prices_and_rejects_invalid_rows():
+    received: list[MarketState15s] = []
+    feed = MarketDataFeed(["BTCUSDT", "ETHUSDT"], received.append)
+    row = market_state_to_payload(fixture_state("BTCUSDT", 0))
+    await feed._dispatch_message(
+        {
+            "states": [
+                {**row, "close_price": True},
+                {**row, "bucket_end": "2026-07-03T00:00:15"},
+                {**row, "close_price": "0.000", "trade_notional": 123},
+                {
+                    **row,
+                    "symbol": "ETHUSDT",
+                    "close_price": None,
+                    "midpoint": 2.75,
+                },
+            ]
+        }
+    )
+    btc, eth = received
+    assert btc.bucket_end == eth.bucket_end
+    assert str(btc.effective_price) == "0.000"
+    assert btc.trade_notional == Decimal("123")
+    assert eth.effective_price == Decimal("2.75")
+    assert replace(eth, midpoint=None).effective_price == eth.mark_price
+    assert replace(eth, midpoint=None, mark_price=None).effective_price is None

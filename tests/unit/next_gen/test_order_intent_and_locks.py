@@ -221,3 +221,31 @@ def test_mark_order_rejected_cleans_locks_and_rolls_back_lot_reservation(
     assert ("a1", batch_id) not in account_state.active_exit_orders
     assert batch.exiting_quantity == Decimal("0")
     assert batch.status == "ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_order_indexes_follow_rollback_rejection_and_late_fill(account_state):
+    state = account_state
+    args = ("BTCUSDT", "LONG", Decimal("1"), Decimal("100"), "batch")
+    first = state.create_entry_order(*args)
+    state.rollback_unsubmitted_order(first)
+    assert not state.orders_by_batch
+    assert not state.unsettled_orders
+    retry = state.create_entry_order(*args)
+    assert retry.client_order_id == first.client_order_id
+    state.mark_order_rejected(retry.client_order_id)
+    assert not state.unsettled_orders
+
+    order = state.create_entry_order(*args)
+    assert order.client_order_id == "e_batch_02"
+    order.status = OrderStatus.RECONCILING
+    assert not state.can_submit_entry_order()
+    for status, qty in [(OrderStatus.CANCELED, "0"), (OrderStatus.FILLED, "1")]:
+        await state.on_order_trade_update(
+            order.client_order_id, order.symbol, order.position_side, order.side,
+            status, Decimal(qty), Decimal("100"), Decimal(qty), Decimal("100"),
+        )
+        assert not state.unsettled_orders
+        assert state.can_submit_entry_order()
+    assert state.orders_by_batch["batch"][order.client_order_id] is order
+    assert state.batches["batch"].quantity == Decimal("1")

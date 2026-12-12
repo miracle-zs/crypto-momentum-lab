@@ -153,6 +153,8 @@ async def test_on_order_trade_update_exit_fill_closes_batch_and_computes_pnl(
     assert batch.quantity == Decimal("0")
     assert batch.exiting_quantity == Decimal("0")
     assert batch.status == "CLOSED"
+    assert not account_state.batches.open_positions
+    assert account_state.batches[batch.batch_id] is batch
     # Realized PnL: (66000 - 65000) * 1.0 = 1000
     assert batch.realized_pnl == Decimal("1000")
 

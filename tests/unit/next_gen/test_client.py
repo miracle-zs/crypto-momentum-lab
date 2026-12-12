@@ -243,7 +243,7 @@ async def test_user_data_stream_parse_order_trade_update():
             "o": "LIMIT",
             "f": "GTC",
             "q": "1.000",
-            "p": "65000.00",
+            "p": "65001.00",
             "ap": "65000.00",
             "sp": "0",
             "x": "TRADE",
@@ -270,6 +270,7 @@ async def test_user_data_stream_parse_order_trade_update():
         order_status=OrderStatus.PARTIALLY_FILLED,
         cum_filled_qty=Decimal("0.400"),
         avg_price=Decimal("65000.00"),
+        order_price=Decimal("65001.00"),
         last_filled_qty=Decimal("0.400"),
         last_filled_price=Decimal("65000.00"),
         exchange_order_id=88888888,
@@ -319,14 +320,30 @@ async def test_user_data_stream_parse_account_update():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["X", "c", "s", "ps", "S", "z", "ap", "l", "L"])
+@pytest.mark.parametrize(
+    "missing", ["X", "c", "s", "ps", "S", "z", "ap", "p", "l", "L"]
+)
 async def test_user_data_stream_rejects_order_event_missing_required_field(missing):
     stream = BinanceUserDataStream(rest_client=AsyncMock())
     handler = AsyncMock()
-    order = {"X": "FILLED", "c": "id", "s": "BTCUSDT", "ps": "LONG", "S": "BUY", "z": "1", "ap": "100", "l": "1", "L": "100"}
+    order = {
+        "X": "FILLED",
+        "c": "id",
+        "s": "BTCUSDT",
+        "ps": "LONG",
+        "S": "BUY",
+        "z": "1",
+        "ap": "100",
+        "p": "101",
+        "l": "1",
+        "L": "100",
+    }
     del order[missing]
-    with pytest.raises(KeyError):
-        await stream.dispatch_raw_event({"e": "ORDER_TRADE_UPDATE", "o": order}, handler, AsyncMock())
+    with pytest.raises(KeyError) as error:
+        await stream.dispatch_raw_event(
+            {"e": "ORDER_TRADE_UPDATE", "o": order}, handler, AsyncMock()
+        )
+    assert error.value.args == (missing,)
     handler.assert_not_awaited()
 
 
@@ -334,7 +351,9 @@ async def test_user_data_stream_rejects_order_event_missing_required_field(missi
 async def test_user_data_stream_rejects_unknown_order_status():
     stream = BinanceUserDataStream(rest_client=AsyncMock())
     with pytest.raises(ValueError, match="Unknown order status"):
-        await stream.dispatch_raw_event({"e": "ORDER_TRADE_UPDATE", "o": {"X": "OTHER"}}, AsyncMock(), AsyncMock())
+        await stream.dispatch_raw_event(
+            {"e": "ORDER_TRADE_UPDATE", "o": {"X": "OTHER"}}, AsyncMock(), AsyncMock()
+        )
 
 
 @pytest.mark.asyncio

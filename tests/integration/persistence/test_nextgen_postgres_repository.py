@@ -79,9 +79,13 @@ async def postgres_repo(
     engine = create_async_database_engine(async_database_url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     day = datetime(2026, 7, 3, tzinfo=UTC)
-    await ensure_runtime_state_partitions(factory, from_at=day, through=day + timedelta(days=1))
+    await ensure_runtime_state_partitions(
+        factory, from_at=day, through=day + timedelta(days=1)
+    )
     now = datetime.now(UTC)
-    await ensure_event_partitions(factory, from_at=now - timedelta(days=1), through=now + timedelta(days=1))
+    await ensure_event_partitions(
+        factory, from_at=now - timedelta(days=1), through=now + timedelta(days=1)
+    )
     repo = PostgresTradingRepository(engine)
 
     # 清理测试数据
@@ -558,6 +562,7 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
     from sqlalchemy import delete
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
+    from crypto_momentum_lab.domain.account.models import AccountFillEvent
     from crypto_momentum_lab.live_rollout.runtime_manifest import (
         load_live_runtime_manifest,
     )
@@ -567,7 +572,10 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
         LivePositionBatchRow,
     )
     from crypto_momentum_lab.operator_dashboard.status import OperationalStatus
-    from crypto_momentum_lab.persistence.postgres.models import StrategyRuntimeEventRow
+    from crypto_momentum_lab.persistence.postgres.models import (
+        AccountFillEventRow,
+        StrategyRuntimeEventRow,
+    )
 
     label = "nextgen-dashboard-test"
     now = datetime.now(UTC)
@@ -609,14 +617,43 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
                     StrategyRuntimeEventRow.run_id == f"nextgen:live:{label}",
                 )
             )
-            for model in (LiveOrderRow, LivePositionBatchRow):
+            for model in (LiveOrderRow, LivePositionBatchRow, AccountFillEventRow):
                 await connection.execute(
                     delete(model).where(model.account_label == label)
                 )
 
     await cleanup()
     try:
+        empty = await queries.account(account_label=label)
+        assert empty.fills == empty.open_orders == empty.positions == []
         await postgres_repo.async_save_order_and_batch(order, batch)
+        await postgres_repo.async_save_exit_decision(
+            "live",
+            label,
+            now - timedelta(seconds=1),
+            {
+                "symbol": batch.symbol,
+                "batch_id": batch.batch_id,
+                "reason": "operator_drain",
+            },
+        )
+        fill = AccountFillEvent(
+            environment="live",
+            account_label=label,
+            symbol=batch.symbol,
+            trade_id="t",
+            order_id="123",
+            side="SELL",
+            price=Decimal("106"),
+            quantity=Decimal("0.1"),
+            realized_pnl=Decimal("0.6"),
+            fee=Decimal("0.01"),
+            fee_asset="USDT",
+            trade_at=now,
+            raw_payload={},
+        )
+        await postgres_repo.async_save_fill(fill)
+        await postgres_repo.async_save_fill(replace(fill, symbol="ETHUSDT"))
         await postgres_repo.async_save_entry_signal(
             "live",
             label,
@@ -638,6 +675,7 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
                 status=OrderStatus.FILLED,
                 filled_qty=Decimal("0.1"),
                 avg_price=Decimal("105"),
+                exchange_order_id=123,
             )
         )
         await postgres_repo.async_save_runtime_status(
@@ -676,6 +714,10 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
         assert account.summary["gross_position_notional"] is None
         assert account.live_signals[0]["signal_id"] == "dashboard-signal"
         assert account.fills[0]["is_exit"] is True
+        assert account.fills[0]["aggregation"] == "fills"
+        assert Decimal(account.fills[0]["price"]) == Decimal("106")
+        assert Decimal(account.fills[0]["fee"]) == Decimal("0.01")
+        assert account.fills[0]["close_path"] == "人工排空"
         metrics = await queries.live_account_metrics()
         point = metrics.accounts[0].metrics_curve[-1]
         assert Decimal(point.equity) == Decimal("1005")
@@ -733,3 +775,101 @@ async def test_dashboard_reads_nextgen_state_and_never_invents_margin(postgres_r
         assert (await stale.market_performance()).market_delay_ms is None
     finally:
         await cleanup()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_restore_batches_and_orders_in_three_account_scoped_reads(
+    postgres_repo: PostgresTradingRepository,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import event
+
+    from crypto_momentum_lab.next_gen.engine import AccountState
+    from crypto_momentum_lab.next_gen.executor import OrderExecutor
+
+    repo = postgres_repo
+    batch = PositionBatch(
+        ENVIRONMENT,
+        ACCOUNT_LABEL,
+        "held",
+        "BTCUSDT",
+        "LONG",
+        Decimal("2"),
+        Decimal("100"),
+        datetime.now(UTC),
+    )
+    closed = replace(batch, batch_id="closed", status="CLOSED", quantity=Decimal("0"))
+    await repo.async_save_batch(batch)
+    await repo.async_save_batch(closed)
+    await repo.async_save_batch(replace(closed, batch_id="unrelated"))
+    await repo.async_save_batch(replace(batch, batch_id="second"))
+    await repo.async_save_batch(replace(batch, account_label="other", batch_id="other"))
+    exit_order = Order(
+        ENVIRONMENT,
+        ACCOUNT_LABEL,
+        "fl_held_04",
+        "held",
+        "BTCUSDT",
+        "SELL",
+        "LONG",
+        "LIMIT",
+        Decimal("2"),
+        Decimal("110"),
+        OrderStatus.PARTIALLY_FILLED,
+        filled_qty=Decimal("0.5"),
+    )
+    await repo.async_save_order(exit_order)
+    await repo.async_save_order(
+        replace(exit_order, client_order_id="fl_held_03", status=OrderStatus.CANCELED)
+    )
+    await repo.async_save_order(
+        replace(exit_order, account_label="other", client_order_id="fl_held_99")
+    )
+    for key, symbol in (("closed", "BTCUSDT"), ("missing", "ETHUSDT")):
+        await repo.async_save_order(
+            Order(
+                ENVIRONMENT,
+                ACCOUNT_LABEL,
+                f"e_{key}_01",
+                key,
+                symbol,
+                "BUY",
+                "LONG",
+                "LIMIT",
+                Decimal("1"),
+                Decimal("100"),
+                OrderStatus.OPEN,
+            )
+        )
+
+    state = AccountState(ENVIRONMENT, ACCOUNT_LABEL, repo)
+    executor = OrderExecutor(AsyncMock(), state, repo)
+    queries = []
+
+    def capture_query(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
+
+    event.listen(repo._engine.sync_engine, "before_cursor_execute", capture_query)
+    try:
+        await executor.load_active_state()
+    finally:
+        event.remove(repo._engine.sync_engine, "before_cursor_execute", capture_query)
+        await executor.close()
+
+    assert len(queries) == 3
+    assert set(state.batches) == {"held", "second", "closed"}
+    assert set(state.orders) == {
+        "fl_held_03",
+        "fl_held_04",
+        "e_closed_01",
+        "e_missing_01",
+    }
+    assert state.batches["held"].exit_order_counter == 4
+    assert state.batches["held"].exiting_quantity == Decimal("1.5")
+    assert state.batches["held"].status == "EXITING"
+    assert state.batches["closed"].status == "CLOSED"
+    assert len(state.active_entry_orders) == 2
+    assert len(state.active_exit_orders) == 1

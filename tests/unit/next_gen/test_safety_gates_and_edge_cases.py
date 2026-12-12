@@ -126,6 +126,7 @@ async def test_user_data_stream_parses_expired_in_match() -> None:
             "ps": "LONG",
             "S": "SELL",
             "X": "EXPIRED_IN_MATCH",
+            "p": "65010.00",
             "z": "0",
             "ap": "0",
             "l": "0",
@@ -142,6 +143,7 @@ async def test_user_data_stream_parses_expired_in_match() -> None:
 
     assert len(order_updates) == 1
     assert order_updates[0]["order_status"] == OrderStatus.CANCELED
+    assert order_updates[0]["order_price"] == Decimal("65010.00")
 
 
 def test_account_update_merges_balances_without_wiping_other_assets() -> None:

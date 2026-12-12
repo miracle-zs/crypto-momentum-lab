@@ -176,13 +176,12 @@ def _latest_event_for_state(
     state: MarketState15s,
 ) -> OrderFlowImpulseEvent | None:
     # Only one trigger can finish confirmation on the newest bucket.
-    # Retain the full scan for possible signals to preserve historical cooldowns.
     trigger = len(states) - config.confirmation_buckets
     if qualifying_return(states, trigger, config) is None:
         return None
-    events = find_order_flow_impulses(states, config)
+    events = find_order_flow_impulses(states, config, detected_at=state.bucket_start)
     for event in reversed(events):
-        if event.symbol == state.symbol and event.detected_at == state.bucket_start:
+        if event.symbol == state.symbol:
             return event
     return None
 

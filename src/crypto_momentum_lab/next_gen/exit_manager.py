@@ -372,7 +372,15 @@ class ExitManager:
         scheduled_batch_ids: list[str] = []
         prices = current_prices or {}
 
-        for batch in list(self._state.batches.values()):
+        positions = self._state.batches.open_positions
+        for batch_id in self._pending_exits.keys() | self._rejected_exit_until.keys():
+            if recovered_batch_id is not None and batch_id != recovered_batch_id:
+                continue
+            if batch_id not in positions:
+                self._pending_exits.pop(batch_id, None)
+                self._rejected_exit_until.pop(batch_id, None)
+
+        for batch in list(positions.values()):
             if recovered_batch_id is not None and batch.batch_id != recovered_batch_id:
                 continue
             if batch.status == "CLOSED" or batch.quantity <= Decimal("0"):
@@ -519,7 +527,7 @@ class ExitManager:
                 if is_entry and not order.is_terminal:
                     if not await self._executor.cancel_and_confirm(order):
                         return
-            if not any(batch.quantity > 0 for batch in self._state.batches.values()):
+            if not self._state.batches.open_positions:
                 self._state.scheduled_flatten_pending = False
         observation = (schedule.localize(now).date().isoformat(), phase.value)
         if observation != self._last_schedule_observation:

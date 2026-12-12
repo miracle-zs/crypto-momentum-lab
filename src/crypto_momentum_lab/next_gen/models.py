@@ -27,6 +27,12 @@ class OrderStatus(Enum):
     REJECTED = auto()  # 发单未受理/提交失败 (本地终态，因 HTTP 网关明确拒单)
 
 
+TERMINAL_ORDER_STATUSES = (
+    OrderStatus.FILLED,
+    OrderStatus.CANCELED,
+    OrderStatus.REJECTED,
+)
+
 STATUS_RANK: dict[OrderStatus, int] = {
     OrderStatus.PENDING: 0,
     OrderStatus.SUBMITTED: 1,
@@ -118,11 +124,7 @@ class Order:
 
     @property
     def is_terminal(self) -> bool:
-        return self.status in (
-            OrderStatus.FILLED,
-            OrderStatus.CANCELED,
-            OrderStatus.REJECTED,
-        )
+        return self.status in TERMINAL_ORDER_STATUSES
 
     def release_batch_reservation(self, batch: PositionBatch) -> Decimal:
         """幂等释放该订单对应的批次平仓预留 (保证单订单至多释放一次)"""

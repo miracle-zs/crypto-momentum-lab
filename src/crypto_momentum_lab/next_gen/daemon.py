@@ -34,7 +34,7 @@ from crypto_momentum_lab.next_gen.client import (
 from crypto_momentum_lab.next_gen.engine import AccountState
 from crypto_momentum_lab.next_gen.executor import OrderExecutor
 from crypto_momentum_lab.next_gen.exit_manager import ExitManager
-from crypto_momentum_lab.next_gen.models import OrderStatus, SystemMode
+from crypto_momentum_lab.next_gen.models import SystemMode
 from crypto_momentum_lab.next_gen.persistence import (
     TradingRepositoryProtocol,
     compute_advisory_lock_key,
@@ -195,7 +195,7 @@ class NextGenDaemon:
             )
         ):
             return
-        for batch in tuple(self.state.batches.values()):
+        for batch in tuple(self.state.batches.open_positions.values()):
             if batch.status != "ACTIVE" or batch.quantity <= 0:
                 continue
             if (
@@ -287,7 +287,8 @@ class NextGenDaemon:
                             )
                         )
                         if not forced and candle.close_price < candle.open_price:
-                            for batch in tuple(self.state.batches.values()):
+                            positions = self.state.batches.open_positions
+                            for batch in tuple(positions.values()):
                                 if (
                                     batch.symbol == candle.symbol
                                     and batch.position_side == "LONG"
@@ -338,8 +339,9 @@ class NextGenDaemon:
         await self.order_executor.close()
 
     async def _publish_runtime_status(self, ready: bool) -> None:
-        unrealized: Decimal | None = Decimal("0")
-        for batch in self.state.batches.values():
+        unrealized: Decimal | None
+        total = Decimal("0")
+        for batch in self.state.batches.open_positions.values():
             if batch.quantity <= 0:
                 continue
             price = self.strategy_engine.latest_prices.get(batch.symbol)
@@ -347,7 +349,9 @@ class NextGenDaemon:
                 unrealized = None
                 break
             direction = Decimal("1") if batch.position_side == "LONG" else Decimal("-1")
-            unrealized += direction * (price - batch.entry_price) * batch.quantity
+            total += direction * (price - batch.entry_price) * batch.quantity
+        else:
+            unrealized = total
 
         margin_used: Decimal | None = None
         account_equity: Decimal | None = None
@@ -559,7 +563,8 @@ class NextGenDaemon:
                         await self._private_gap_detected.wait()
                         if not self.stop_event.is_set():
                             raise RuntimeError(
-                                "Private stream interrupted with active account responsibility; restart required"
+                                "Private stream interrupted with active account "
+                                "responsibility; restart required"
                             )
 
                     tg.create_task(restart_on_private_gap())
@@ -615,10 +620,7 @@ class NextGenDaemon:
                         raise RuntimeError(
                             "Private state became unavailable during startup"
                         )
-                    if any(
-                        order.status == OrderStatus.RECONCILING
-                        for order in self.state.orders.values()
-                    ):
+                    if self.state.has_reconciling_order():
                         self.state.set_system_mode(SystemMode.DEGRADED)
                     else:
                         self.state.set_system_mode(SystemMode.RUNNING)

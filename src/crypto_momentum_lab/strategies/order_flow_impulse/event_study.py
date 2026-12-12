@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -93,48 +94,45 @@ class OrderFlowImpulseEvent:
 def find_order_flow_impulses(
     states: Iterable[MarketState15s],
     config: OrderFlowImpulseConfig,
+    *,
+    detected_at: datetime | None = None,
 ) -> tuple[OrderFlowImpulseEvent, ...]:
+    """Filter by detection time after accounting for earlier signals and cooldown."""
     events: list[OrderFlowImpulseEvent] = []
     for symbol_states in _states_by_symbol(states).values():
-        events.extend(_find_symbol_events(symbol_states, config))
+        events.extend(_find_symbol_events(symbol_states, config, detected_at))
     return tuple(sorted(events, key=lambda event: (event.symbol, event.detected_at)))
 
 
 def _find_symbol_events(
     states: tuple[MarketState15s, ...],
     config: OrderFlowImpulseConfig,
+    detected_at: datetime | None,
 ) -> tuple[OrderFlowImpulseEvent, ...]:
     events: list[OrderFlowImpulseEvent] = []
     index = _first_candidate_index(config)
-    while index < len(states):
-        candidate = _candidate_at(states, index, config)
-        if candidate is None:
+    # Earlier triggers can suppress this detection only via confirmation or cooldown.
+    if (
+        detected_at is not None
+        and config.confirmation_buckets == 1
+        and not config.cooldown_buckets
+    ):
+        index = bisect_left(states, detected_at, lo=index, key=lambda s: s.bucket_start)
+    confirmation_offset = config.confirmation_buckets - 1
+    while index + confirmation_offset < len(states):
+        detection_index = index + confirmation_offset
+        if (
+            detected_at is not None
+            and states[detection_index].bucket_start > detected_at
+        ):
+            break
+        event = _candidate_at(states, index, config)
+        if event is None:
             index += 1
             continue
-        direction, breakout_level = candidate
-        detection_index = _confirmed_detection_index(
-            states,
-            index,
-            direction=direction,
-            breakout_level=breakout_level,
-            config=config,
-        )
-        if detection_index is None:
-            index += 1
-            continue
-        event = _build_event(
-            states,
-            index,
-            detection_index,
-            direction=direction,
-            breakout_level=breakout_level,
-            config=config,
-        )
-        if event is not None:
+        if detected_at is None or event.detected_at == detected_at:
             events.append(event)
-            index = detection_index + config.cooldown_buckets + 1
-        else:
-            index += 1
+        index = detection_index + config.cooldown_buckets + 1
     return tuple(events)
 
 
@@ -169,28 +167,45 @@ def _candidate_at(
     states: tuple[MarketState15s, ...],
     index: int,
     config: OrderFlowImpulseConfig,
-) -> tuple[OrderFlowDirection, Decimal] | None:
+) -> OrderFlowImpulseEvent | None:
     impulse_return = qualifying_return(states, index, config)
     if impulse_return is None:
         return None
     impulse = _impulse_window(states, index, config)
     baseline = _baseline_window(states, index, config)
-    breakout = _breakout_window(states, index, config)
-    if impulse is None or baseline is None or breakout is None:
+    if impulse is None or baseline is None:
         return None
-    metrics = _impulse_metrics(impulse, baseline)
-    if metrics is None:
+    baseline_total = sum(
+        (state.trade_notional for state in baseline),
+        Decimal("0"),
+    )
+    baseline_notional = baseline_total / Decimal(len(baseline)) * Decimal(len(impulse))
+    if baseline_notional <= 0:
         return None
-    (
-        aggressive_imbalance,
-        _baseline_notional,
-        notional_intensity,
-    ) = metrics
+    impulse_notional = sum(
+        (state.trade_notional for state in impulse),
+        Decimal("0"),
+    )
+    notional_intensity = impulse_notional / baseline_notional
     if notional_intensity < config.min_notional_intensity:
         return None
+    aggressive_buy_notional = sum(
+        (state.aggressive_buy_notional for state in impulse),
+        Decimal("0"),
+    )
+    aggressive_sell_notional = sum(
+        (state.aggressive_sell_notional for state in impulse),
+        Decimal("0"),
+    )
+    aggressive_imbalance = _aggressive_imbalance(
+        aggressive_buy_notional, aggressive_sell_notional
+    )
     start_price = _state_price(impulse[0])
     end_price = _state_price(impulse[-1])
     if start_price is None or end_price is None:
+        return None
+    breakout = _breakout_window(states, index, config)
+    if breakout is None:
         return None
     breakout_high, breakout_low = _breakout_bounds(breakout)
     if breakout_high is None or breakout_low is None:
@@ -200,14 +215,83 @@ def _candidate_at(
         and aggressive_imbalance >= config.min_aggressive_imbalance
         and end_price > breakout_high
     ):
-        return OrderFlowDirection.UP, breakout_high
-    if (
+        direction, breakout_level = OrderFlowDirection.UP, breakout_high
+    elif (
         -impulse_return >= config.min_return_pct
         and aggressive_imbalance <= -config.min_aggressive_imbalance
         and end_price < breakout_low
     ):
-        return OrderFlowDirection.DOWN, breakout_low
-    return None
+        direction, breakout_level = OrderFlowDirection.DOWN, breakout_low
+    else:
+        return None
+    detection_index = _confirmed_detection_index(
+        states, index, direction=direction, breakout_level=breakout_level, config=config
+    )
+    if detection_index is None:
+        return None
+    event_price = _state_price(states[detection_index])
+    notional_5m_vs_30m = (
+        _notional_volume_ratio(states, detection_index)
+        if config.min_notional_5m_vs_30m > 0
+        else None
+    )
+    if config.min_notional_5m_vs_30m > 0 and (
+        notional_5m_vs_30m is None or notional_5m_vs_30m < config.min_notional_5m_vs_30m
+    ):
+        return None
+    if event_price is None:
+        return None
+    directional_return = (
+        impulse_return if direction is OrderFlowDirection.UP else -impulse_return
+    )
+    forward_returns = {
+        horizon: _forward_return(
+            states,
+            detection_index,
+            horizon,
+            direction=direction,
+            event_price=event_price,
+        )
+        for horizon in config.forward_horizon_buckets
+    }
+    available_returns = tuple(
+        value for value in forward_returns.values() if value is not None
+    )
+    detection_state = states[detection_index]
+    return OrderFlowImpulseEvent(
+        symbol=detection_state.symbol,
+        direction=direction,
+        detected_at=detection_state.bucket_start,
+        impulse_start=impulse[0].bucket_start,
+        impulse_end=impulse[-1].bucket_end,
+        impulse_start_price=start_price,
+        impulse_end_price=end_price,
+        impulse_return_pct=directional_return,
+        breakout_level=breakout_level,
+        breakout_distance_pct=_breakout_distance_pct(
+            event_price,
+            direction=direction,
+            breakout_level=breakout_level,
+        ),
+        impulse_trade_count=sum(state.trade_count for state in impulse),
+        impulse_trade_notional=impulse_notional,
+        aggressive_buy_notional=aggressive_buy_notional,
+        aggressive_sell_notional=aggressive_sell_notional,
+        aggressive_imbalance=aggressive_imbalance,
+        baseline_notional=baseline_notional,
+        notional_intensity=notional_intensity,
+        notional_5m_vs_30m=notional_5m_vs_30m,
+        spread=detection_state.spread,
+        midpoint=detection_state.midpoint,
+        liquidation_count=sum(state.liquidation_count for state in impulse),
+        liquidation_notional=sum(
+            (state.liquidation_notional for state in impulse),
+            Decimal("0"),
+        ),
+        forward_returns=forward_returns,
+        max_favorable_return=max(available_returns) if available_returns else None,
+        max_adverse_return=min(available_returns) if available_returns else None,
+    )
 
 
 def _confirmed_detection_index(
@@ -236,107 +320,6 @@ def _confirmed_detection_index(
         elif price >= breakout_level or imbalance > -config.min_aggressive_imbalance:
             return None
     return end_index
-
-
-def _build_event(
-    states: tuple[MarketState15s, ...],
-    trigger_index: int,
-    detection_index: int,
-    *,
-    direction: OrderFlowDirection,
-    breakout_level: Decimal,
-    config: OrderFlowImpulseConfig,
-) -> OrderFlowImpulseEvent | None:
-    impulse = _impulse_window(states, trigger_index, config)
-    baseline = _baseline_window(states, trigger_index, config)
-    impulse_return = qualifying_return(states, trigger_index, config)
-    if impulse is None or baseline is None or impulse_return is None:
-        return None
-    metrics = _impulse_metrics(impulse, baseline)
-    if metrics is None:
-        return None
-    (
-        aggressive_imbalance,
-        baseline_notional,
-        notional_intensity,
-    ) = metrics
-    impulse_start_price = _state_price(impulse[0])
-    impulse_end_price = _state_price(impulse[-1])
-    event_price = _state_price(states[detection_index])
-    notional_5m_vs_30m = (
-        _notional_volume_ratio(states, detection_index)
-        if config.min_notional_5m_vs_30m > 0
-        else None
-    )
-    if config.min_notional_5m_vs_30m > 0 and (
-        notional_5m_vs_30m is None or notional_5m_vs_30m < config.min_notional_5m_vs_30m
-    ):
-        return None
-    if impulse_start_price is None or impulse_end_price is None or event_price is None:
-        return None
-    directional_return = (
-        impulse_return if direction is OrderFlowDirection.UP else -impulse_return
-    )
-    impulse_trade_notional = sum(
-        (state.trade_notional for state in impulse),
-        Decimal("0"),
-    )
-    aggressive_buy_notional = sum(
-        (state.aggressive_buy_notional for state in impulse),
-        Decimal("0"),
-    )
-    aggressive_sell_notional = sum(
-        (state.aggressive_sell_notional for state in impulse),
-        Decimal("0"),
-    )
-    forward_returns = {
-        horizon: _forward_return(
-            states,
-            detection_index,
-            horizon,
-            direction=direction,
-            event_price=event_price,
-        )
-        for horizon in config.forward_horizon_buckets
-    }
-    available_returns = tuple(
-        value for value in forward_returns.values() if value is not None
-    )
-    detection_state = states[detection_index]
-    return OrderFlowImpulseEvent(
-        symbol=detection_state.symbol,
-        direction=direction,
-        detected_at=detection_state.bucket_start,
-        impulse_start=impulse[0].bucket_start,
-        impulse_end=impulse[-1].bucket_end,
-        impulse_start_price=impulse_start_price,
-        impulse_end_price=impulse_end_price,
-        impulse_return_pct=directional_return,
-        breakout_level=breakout_level,
-        breakout_distance_pct=_breakout_distance_pct(
-            event_price,
-            direction=direction,
-            breakout_level=breakout_level,
-        ),
-        impulse_trade_count=sum(state.trade_count for state in impulse),
-        impulse_trade_notional=impulse_trade_notional,
-        aggressive_buy_notional=aggressive_buy_notional,
-        aggressive_sell_notional=aggressive_sell_notional,
-        aggressive_imbalance=aggressive_imbalance,
-        baseline_notional=baseline_notional,
-        notional_intensity=notional_intensity,
-        notional_5m_vs_30m=notional_5m_vs_30m,
-        spread=detection_state.spread,
-        midpoint=detection_state.midpoint,
-        liquidation_count=sum(state.liquidation_count for state in impulse),
-        liquidation_notional=sum(
-            (state.liquidation_notional for state in impulse),
-            Decimal("0"),
-        ),
-        forward_returns=forward_returns,
-        max_favorable_return=max(available_returns) if available_returns else None,
-        max_adverse_return=min(available_returns) if available_returns else None,
-    )
 
 
 def _notional_volume_ratio(
@@ -440,36 +423,6 @@ def qualifying_return(
         return None
     change = (end_price - start_price) / start_price
     return change if abs(change) >= config.min_return_pct else None
-
-
-def _impulse_metrics(
-    impulse: tuple[MarketState15s, ...],
-    baseline: tuple[MarketState15s, ...],
-) -> tuple[Decimal, Decimal, Decimal] | None:
-    baseline_total = sum(
-        (state.trade_notional for state in baseline),
-        Decimal("0"),
-    )
-    baseline_notional = baseline_total / Decimal(len(baseline)) * Decimal(len(impulse))
-    if baseline_notional <= 0:
-        return None
-    impulse_notional = sum(
-        (state.trade_notional for state in impulse),
-        Decimal("0"),
-    )
-    aggressive_buy_notional = sum(
-        (state.aggressive_buy_notional for state in impulse),
-        Decimal("0"),
-    )
-    aggressive_sell_notional = sum(
-        (state.aggressive_sell_notional for state in impulse),
-        Decimal("0"),
-    )
-    return (
-        _aggressive_imbalance(aggressive_buy_notional, aggressive_sell_notional),
-        baseline_notional,
-        impulse_notional / baseline_notional,
-    )
 
 
 def _breakout_bounds(

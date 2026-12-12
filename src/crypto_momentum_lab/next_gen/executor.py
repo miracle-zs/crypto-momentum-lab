@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -16,7 +16,7 @@ from crypto_momentum_lab.next_gen.client import (
     BinanceOrderRejectedError,
     BinanceRestClient,
 )
-from crypto_momentum_lab.next_gen.engine import AccountState
+from crypto_momentum_lab.next_gen.engine import AccountState, PositionBatches
 from crypto_momentum_lab.next_gen.models import Order, OrderStatus, SystemMode
 from crypto_momentum_lab.next_gen.persistence import TradingRepositoryProtocol
 from crypto_momentum_lab.next_gen.symbol_rules import SymbolRulesRegistry
@@ -175,27 +175,35 @@ class OrderExecutor:
         """Restore outstanding orders and their batches, without replaying history."""
         env, account = self._state.environment, self._state.account_label
         self._state.orders.clear()
+        self._state.unsettled_orders.clear()
+        self._state.orders_by_batch.clear()
         self._state.active_entry_orders.clear()
         self._state.active_exit_orders.clear()
-        batches = await self._db.async_get_active_batches(env, account)
         active_orders = await self._db.async_get_active_orders(env, account)
-        self._state.batches = {b.batch_id: deepcopy(b) for b in batches}
-        for order in active_orders:
-            self._state.orders[order.client_order_id] = order
-            if order.batch_id not in self._state.batches:
-                batch = await self._db.async_get_batch(env, account, order.batch_id)
-                if batch is not None:
-                    self._state.batches[batch.batch_id] = deepcopy(batch)
-        for batch in self._state.batches.values():
-            orders = await self._db.async_get_batch_orders(env, account, batch.batch_id)
-            self._state.orders.update({o.client_order_id: o for o in orders})
-            batch.exiting_quantity = Decimal("0")
-            for order in orders:
-                if order.client_order_id.startswith(("fl_", "fm_")):
-                    sequence = int(order.client_order_id.rsplit("_", 1)[-1])
-                    batch.exit_order_counter = max(batch.exit_order_counter, sequence)
+        # An outstanding entry can reference a closed or not-yet-created batch.
+        batches = await self._db.async_get_active_batches(
+            env,
+            account,
+            include_batch_ids=frozenset(order.batch_id for order in active_orders),
+        )
+        self._state.batches = PositionBatches()
+        for loaded in batches:
+            batch = replace(loaded, exiting_quantity=Decimal("0"))
             if batch.quantity > 0:
                 batch.status = "ACTIVE"
+            self._state.batches[batch.batch_id] = batch
+        for order in active_orders:
+            self._state.register_order(order)
+        if batches:
+            orders = await self._db.async_get_orders_for_batches(
+                env, account, frozenset(self._state.batches)
+            )
+            for order in orders:
+                self._state.register_order(order)
+                if order.client_order_id.startswith(("fl_", "fm_")):
+                    batch = self._state.batches[order.batch_id]
+                    sequence = int(order.client_order_id.rsplit("_", 1)[-1])
+                    batch.exit_order_counter = max(batch.exit_order_counter, sequence)
         for order in self._state.orders.values():
             if order.is_terminal:
                 continue
