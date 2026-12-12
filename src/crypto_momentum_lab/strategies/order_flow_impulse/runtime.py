@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -22,6 +23,7 @@ from crypto_momentum_lab.strategies.order_flow_impulse.event_study import (
     OrderFlowImpulseConfig,
     OrderFlowImpulseEvent,
     find_order_flow_impulses,
+    qualifying_return,
 )
 from crypto_momentum_lab.strategies.runtime_state import (
     StrategyRuntimeState,
@@ -52,16 +54,16 @@ class OrderFlowImpulseRuntimeStrategy:
         self._config = config
         self._identity = identity
         self._runtime = StrategyRuntimeState()
+        self._requirement = StrategyDataRequirement(
+            warmup_buckets=_warmup_buckets(config.event_config),
+            max_gap_seconds=30,
+        )
 
     def metadata(self) -> StrategyMetadata:
         return StrategyMetadata(name="orderflow_impulse", version="v0")
 
     def required_data(self) -> StrategyDataRequirement:
-        event_config = self._config.event_config
-        return StrategyDataRequirement(
-            warmup_buckets=_warmup_buckets(event_config),
-            max_gap_seconds=30,
-        )
+        return self._requirement
 
     def warm_market_state(self, state: MarketState15s) -> None:
         """Rebuild the derivable rolling buffer without evaluating signals.
@@ -162,17 +164,22 @@ class OrderFlowImpulseRuntimeStrategy:
 
     def _find_event(
         self,
-        states: tuple[MarketState15s, ...],
+        states: Sequence[MarketState15s],
         state: MarketState15s,
     ) -> OrderFlowImpulseEvent | None:
         return _latest_event_for_state(states, self._config.event_config, state)
 
 
 def _latest_event_for_state(
-    states: tuple[MarketState15s, ...],
+    states: Sequence[MarketState15s],
     config: OrderFlowImpulseConfig,
     state: MarketState15s,
 ) -> OrderFlowImpulseEvent | None:
+    # Only one trigger can finish confirmation on the newest bucket.
+    # Retain the full scan for possible signals to preserve historical cooldowns.
+    trigger = len(states) - config.confirmation_buckets
+    if qualifying_return(states, trigger, config) is None:
+        return None
     events = find_order_flow_impulses(states, config)
     for event in reversed(events):
         if event.symbol == state.symbol and event.detected_at == state.bucket_start:

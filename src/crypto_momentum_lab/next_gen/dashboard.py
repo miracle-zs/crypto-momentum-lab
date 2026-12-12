@@ -5,11 +5,15 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from sqlalchemy import func, select, text, tuple_
+from sqlalchemy import func, select, text, tuple_, union_all
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from crypto_momentum_lab.live_rollout.runtime_manifest import LiveRuntimeAccount
-from crypto_momentum_lab.next_gen.db_models import LiveOrderRow, LivePositionBatchRow
+from crypto_momentum_lab.next_gen.db_models import (
+    OPEN_ORDER,
+    LiveOrderRow,
+    LivePositionBatchRow,
+)
 from crypto_momentum_lab.operator_dashboard.overview_queries import (
     live_account_fleet_status,
 )
@@ -34,7 +38,6 @@ from crypto_momentum_lab.persistence.postgres.models import (
     StrategyRuntimeEventRow,
 )
 
-TERMINAL_STATUSES = ("FILLED", "CANCELED", "EXPIRED", "REJECTED")
 EquityRange = Literal["24h"]
 _EQUITY_RANGES: dict[str, tuple[timedelta, int]] = {
     "24h": (timedelta(hours=24), 6 * 60),
@@ -60,19 +63,38 @@ class NextGenDashboardQueries:
         self._accounts = {account.label: account for account in accounts}
         self._clock = clock
 
-    async def _status(
-        self, account_label: str
-    ) -> tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]:
-        async with self._sessions() as session:
-            row = await session.scalar(
+    async def _statuses(
+        self,
+    ) -> dict[str, tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]]:
+        run_ids = {label: f"nextgen:live:{label}" for label in self._accounts}
+        if not run_ids:
+            return {}
+        # Preserve one indexed LIMIT per account in a single database round trip.
+        latest = union_all(
+            *(
                 select(StrategyRuntimeEventRow)
                 .where(
-                    StrategyRuntimeEventRow.run_id == f"nextgen:live:{account_label}",
+                    StrategyRuntimeEventRow.run_id == run_id,
                     StrategyRuntimeEventRow.event_type == "nextgen_runtime_status",
                 )
                 .order_by(StrategyRuntimeEventRow.occurred_at.desc())
                 .limit(1)
+                for run_id in run_ids.values()
             )
+        )
+        async with self._sessions() as session:
+            rows = await session.scalars(
+                select(StrategyRuntimeEventRow).from_statement(latest)
+            )
+            by_run = {row.run_id: row for row in rows}
+        return {
+            label: self._status(label, by_run.get(run_id))
+            for label, run_id in run_ids.items()
+        }
+
+    def _status(
+        self, account_label: str, row: StrategyRuntimeEventRow | None
+    ) -> tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]:
         if row is None:
             return LiveAccountSummaryResponse(
                 account_label=account_label,
@@ -121,7 +143,7 @@ class NextGenDashboardQueries:
         ), row
 
     async def live_accounts(self) -> LiveAccountsResponse:
-        accounts = [(await self._status(label))[0] for label in self._accounts]
+        accounts = [summary for summary, _ in (await self._statuses()).values()]
         return LiveAccountsResponse(
             status=live_account_fleet_status(accounts), accounts=accounts
         )
@@ -139,8 +161,7 @@ class NextGenDashboardQueries:
 
     async def market_performance(self) -> MarketDataPerformanceResponse:
         samples = []
-        for label in self._accounts:
-            _, row = await self._status(label)
+        for _, row in (await self._statuses()).values():
             if row is None or not row.details.get("market_data"):
                 continue
             sample = cast(dict[str, Any], row.details["market_data"])
@@ -276,8 +297,7 @@ class NextGenDashboardQueries:
     ) -> LiveAccountMetricsResponse:
         accounts = []
         summaries = []
-        for label in self._accounts:
-            summary, _ = await self._status(label)
+        for label, (summary, _) in (await self._statuses()).items():
             summaries.append(summary)
             start, end, interval, points = await self._equity_points(
                 label, equity_range
@@ -308,11 +328,7 @@ class NextGenDashboardQueries:
         if label not in self._accounts:
             raise ValueError("Unknown NextGen live account")
         config = self._accounts[label]
-        account_statuses: dict[
-            str, tuple[LiveAccountSummaryResponse, StrategyRuntimeEventRow | None]
-        ] = {}
-        for account_name in self._accounts:
-            account_statuses[account_name] = await self._status(account_name)
+        account_statuses = await self._statuses()
         summary, status_row = account_statuses[label]
         payload: dict[str, Any] | None = (
             None if status_row is None else cast(dict[str, Any], status_row.details)
@@ -416,7 +432,7 @@ class NextGenDashboardQueries:
                     select(LiveOrderRow).where(
                         LiveOrderRow.environment == "live",
                         LiveOrderRow.account_label == label,
-                        LiveOrderRow.status.not_in(TERMINAL_STATUSES),
+                        OPEN_ORDER,
                     )
                 )
             ).all()
@@ -797,7 +813,7 @@ class NextGenDashboardQueries:
                     .where(
                         LiveOrderRow.environment == "live",
                         LiveOrderRow.account_label.in_(self._accounts),
-                        LiveOrderRow.status.not_in(TERMINAL_STATUSES),
+                        OPEN_ORDER,
                     )
                     .order_by(LiveOrderRow.updated_at.desc())
                 )

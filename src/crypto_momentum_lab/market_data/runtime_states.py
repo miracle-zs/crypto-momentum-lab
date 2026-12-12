@@ -1,6 +1,7 @@
 import asyncio
 import heapq
 import time
+from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -43,9 +44,10 @@ type _DurableBatch = tuple[
 ]
 type _DurableCommand = _DurableBatch | AggTradeGap
 
-_BUCKET_SECONDS = 15
+_BUCKET_DURATION = timedelta(seconds=15)
 _SNAPSHOT_BUILD_YIELD_EVERY = 8
 _LATENESS_THRESHOLDS_SECONDS = (0.4, 0.5, 1.0, 2.0, 3.0)
+_CLOSE_DELAYS = tuple(timedelta(seconds=s) for s in _LATENESS_THRESHOLDS_SECONDS)
 _LATENESS_BUCKET_UPPER_BOUNDS_MS = (
     0.0,
     50.0,
@@ -163,22 +165,18 @@ class _EventLatenessCounters:
         if lateness_seconds < 0:
             self.negative_lateness_count += 1
         lateness_ms = lateness_seconds * 1000
-        bucket_index = len(_LATENESS_BUCKET_UPPER_BOUNDS_MS)
-        for index, upper_bound_ms in enumerate(_LATENESS_BUCKET_UPPER_BOUNDS_MS):
-            if lateness_ms <= upper_bound_ms:
-                bucket_index = index
-                break
+        bucket_index = bisect_left(_LATENESS_BUCKET_UPPER_BOUNDS_MS, lateness_ms)
         self.lateness_bucket_counts[bucket_index] += 1
         for index, threshold_seconds in enumerate(_LATENESS_THRESHOLDS_SECONDS):
             if lateness_seconds > threshold_seconds:
                 self.received_over_threshold_counts[index] += 1
 
-    def observe_normalized(self, *, simulated_close_drops: tuple[bool, ...]) -> None:
-        if len(simulated_close_drops) != len(_LATENESS_THRESHOLDS_SECONDS):
-            raise ValueError("simulated_close_drops has an unexpected length")
+    def observe_normalized(self, *, past_end: timedelta) -> None:
         self.normalized_event_count += 1
-        for index, would_drop in enumerate(simulated_close_drops):
-            if would_drop:
+        if past_end >= _CLOSE_DELAYS[0]:
+            for index, delay in enumerate(_CLOSE_DELAYS):
+                if past_end < delay:
+                    break
                 self.simulated_close_drop_counts[index] += 1
 
     def snapshot(self) -> dict[str, object]:
@@ -229,6 +227,8 @@ class ClosedMarketStatePublisher:
         self._realtime_state_sink = realtime_state_sink
         self._on_durable_state_persisted = on_durable_state_persisted
         self._config = config
+        self._realtime_delay = timedelta(seconds=config.realtime_closure_delay_seconds)
+        self._durable_delay = timedelta(seconds=config.durable_closure_delay_seconds)
         self._accumulators_by_bucket: dict[_BucketKey, MarketState15sAccumulator] = {}
         self._latest_book_ticker_by_bucket: dict[
             _BucketKey,
@@ -272,7 +272,7 @@ class ClosedMarketStatePublisher:
         self._observed_symbol_keys: set[tuple[str, str]] = set()
         self._exchange_by_symbol_key: dict[tuple[str, str], str] = {}
         self._last_materialized_bucket_by_symbol: dict[tuple[str, str], datetime] = {}
-        self._last_materialized_empty_buckets_through: datetime | None = None
+        self._next_empty_bucket_end: datetime | None = None
         self._last_state_by_symbol: dict[tuple[str, str], MarketState15s] = {}
         self._durable_queue: asyncio.Queue[_DurableCommand | None] | None = None
         self._durable_task: asyncio.Task[None] | None = None
@@ -308,7 +308,7 @@ class ClosedMarketStatePublisher:
                         quote_cache.pop(symbol_key, None)
         self._expected_symbols = expected_symbols
         self._realtime_continuity.set_monitored_symbols(expected_symbols)
-        self._last_materialized_empty_buckets_through = None
+        self._next_empty_bucket_end = None
 
     async def start(self) -> None:
         if self._durable_task is not None:
@@ -450,11 +450,10 @@ class ClosedMarketStatePublisher:
             if (
                 key in self._accumulators_by_bucket
                 or self._latest_durable_watermark_at is None
-                or bucket + timedelta(seconds=_BUCKET_SECONDS)
-                > self._latest_durable_watermark_at
+                or bucket + _BUCKET_DURATION > self._latest_durable_watermark_at
             ):
                 self._incomplete_buckets.setdefault(key, 0)
-            bucket += timedelta(seconds=_BUCKET_SECONDS)
+            bucket += _BUCKET_DURATION
         current_key = (
             gap.environment,
             gap.symbol,
@@ -499,12 +498,8 @@ class ClosedMarketStatePublisher:
         self._normalized_event_count += 1
         if self._max_seen_event_at is None or event.event_at > self._max_seen_event_at:
             self._max_seen_event_at = event.event_at
-        realtime_watermark = self._max_seen_event_at - timedelta(
-            seconds=self._config.realtime_closure_delay_seconds
-        )
-        durable_watermark = self._max_seen_event_at - timedelta(
-            seconds=self._config.durable_closure_delay_seconds
-        )
+        realtime_watermark = self._max_seen_event_at - self._realtime_delay
+        durable_watermark = self._max_seen_event_at - self._durable_delay
         self._latest_watermark_at = realtime_watermark
         self._latest_durable_watermark_at = durable_watermark
 
@@ -515,12 +510,8 @@ class ClosedMarketStatePublisher:
         self._materialize_empty_buckets_through(realtime_watermark)
 
         key = _bucket_key(event)
-        bucket_end = key[2] + timedelta(seconds=_BUCKET_SECONDS)
-        simulated_close_drops = tuple(
-            bucket_end <= self._max_seen_event_at - timedelta(seconds=threshold_seconds)
-            for threshold_seconds in _LATENESS_THRESHOLDS_SECONDS
-        )
-        counters.observe_normalized(simulated_close_drops=simulated_close_drops)
+        bucket_end = key[2] + _BUCKET_DURATION
+        counters.observe_normalized(past_end=self._max_seen_event_at - bucket_end)
         # The durable watermark is the point after which the event can no
         # longer be incorporated into the audit row. Events between the two
         # clocks are deliberately accepted after realtime publication and are
@@ -551,15 +542,13 @@ class ClosedMarketStatePublisher:
         symbol_key = (event.environment, event.symbol)
         if symbol_key not in self._observed_symbol_keys:
             self._observed_symbol_keys.add(symbol_key)
-            self._last_materialized_empty_buckets_through = None
+            self._next_empty_bucket_end = None
         self._exchange_by_symbol_key.setdefault(symbol_key, event.exchange)
-        self._materialize_empty_buckets_before_event(
-            symbol_key=symbol_key,
-            current_bucket=key[2],
-        )
-
         accumulator = self._accumulators_by_bucket.get(key)
         if accumulator is None:
+            self._materialize_buckets_until(
+                symbol_key=symbol_key, through_bucket=key[2] - _BUCKET_DURATION
+            )
             accumulator = MarketState15sAccumulator.for_bucket(event)
             self._activate_accumulator(key, accumulator)
         self._remember_materialized_bucket(key)
@@ -573,10 +562,21 @@ class ClosedMarketStatePublisher:
             self._latest_book_ticker_by_bucket[key] = event
         else:
             accumulator.observe(event)
-        await self._close_ready_buckets(
-            realtime_watermark=realtime_watermark,
-            durable_watermark=durable_watermark,
-        )
+        if (
+            (
+                self._realtime_deadlines
+                and self._realtime_deadlines[0][0] <= realtime_watermark
+            )
+            or (
+                self._durable_deadlines
+                and self._durable_deadlines[0][0] <= durable_watermark
+            )
+            or self._incomplete_buckets
+        ):
+            await self._close_ready_buckets(
+                realtime_watermark=realtime_watermark,
+                durable_watermark=durable_watermark,
+            )
 
     async def _close_ready_buckets(
         self,
@@ -660,33 +660,18 @@ class ClosedMarketStatePublisher:
         if not self._expected_symbols or not self._observed_symbol_keys:
             return
         # A bucket is eligible only after its end is behind the watermark.
-        through_bucket = bucket_start_15s(
-            watermark - timedelta(seconds=_BUCKET_SECONDS)
-        )
         if (
-            self._last_materialized_empty_buckets_through is not None
-            and through_bucket <= self._last_materialized_empty_buckets_through
+            self._next_empty_bucket_end is not None
+            and watermark < self._next_empty_bucket_end
         ):
             return
+        through_bucket = bucket_start_15s(watermark - _BUCKET_DURATION)
         for symbol_key in sorted(self._observed_symbol_keys):
             self._materialize_buckets_until(
                 symbol_key=symbol_key,
                 through_bucket=through_bucket,
             )
-        self._last_materialized_empty_buckets_through = through_bucket
-
-    def _materialize_empty_buckets_before_event(
-        self,
-        *,
-        symbol_key: tuple[str, str],
-        current_bucket: datetime,
-    ) -> None:
-        if not self._is_dense_symbol(symbol_key):
-            return
-        self._materialize_buckets_until(
-            symbol_key=symbol_key,
-            through_bucket=current_bucket - timedelta(seconds=_BUCKET_SECONDS),
-        )
+        self._next_empty_bucket_end = through_bucket + 2 * _BUCKET_DURATION
 
     def _materialize_buckets_until(
         self,
@@ -700,21 +685,28 @@ class ClosedMarketStatePublisher:
         exchange = self._exchange_by_symbol_key.get(symbol_key)
         if last_bucket is None or exchange is None:
             return
-        next_bucket = last_bucket + timedelta(seconds=_BUCKET_SECONDS)
+        next_bucket = last_bucket + _BUCKET_DURATION
         if next_bucket > through_bucket:
             return
-        # Only the first new bucket needs a predecessor lookup. Every later
-        # bucket in this loop is preceded by the one just materialized, so its
-        # state is carried forward instead of re-scanning every bucketed symbol
-        # once per materialized bucket (that scan is quadratic in the number of
-        # buckets being filled, which a long gap or a restart can make large).
-        previous_state = self._previous_state_for_symbol(
-            symbol_key,
-            before_bucket=next_bucket,
-        )
         initial_quote = self._durable_latest_quotes.get(
             symbol_key
         ) or self._realtime_latest_quotes.get(symbol_key)
+        # Durable eviction is chronological. The latest materialized bucket
+        # is either still active or already represented by the published state.
+        previous_key = (*symbol_key, last_bucket)
+        previous = self._accumulators_by_bucket.get(previous_key)
+        if previous is not None:
+            previous_state: MarketState15s | None = previous.snapshot(
+                initial_quote=initial_quote,
+                latest_quote=self._latest_book_ticker_by_bucket.get(previous_key),
+            ).state
+        else:
+            previous_state = self._last_state_by_symbol.get(symbol_key)
+            if (
+                previous_state is not None
+                and previous_state.bucket_start >= next_bucket
+            ):
+                previous_state = None
         while next_bucket <= through_bucket:
             key = (symbol_key[0], symbol_key[1], next_bucket)
             accumulator = self._accumulators_by_bucket.get(key)
@@ -732,35 +724,7 @@ class ClosedMarketStatePublisher:
                 latest_quote=self._latest_book_ticker_by_bucket.get(key),
             ).state
             self._last_materialized_bucket_by_symbol[symbol_key] = next_bucket
-            next_bucket += timedelta(seconds=_BUCKET_SECONDS)
-
-    def _previous_state_for_symbol(
-        self,
-        symbol_key: tuple[str, str],
-        *,
-        before_bucket: datetime,
-    ) -> MarketState15s | None:
-        candidates = [
-            (key, accumulator)
-            for key, accumulator in self._accumulators_by_bucket.items()
-            if ((key[0], key[1]) == symbol_key and key[2] < before_bucket)
-        ]
-        if candidates:
-            previous_key, accumulator = max(
-                candidates,
-                key=lambda item: item[0][2],
-            )
-            return accumulator.snapshot(
-                initial_quote=(
-                    self._durable_latest_quotes.get(symbol_key)
-                    or self._realtime_latest_quotes.get(symbol_key)
-                ),
-                latest_quote=self._latest_book_ticker_by_bucket.get(previous_key),
-            ).state
-        previous_state = self._last_state_by_symbol.get(symbol_key)
-        if previous_state is not None and previous_state.bucket_start < before_bucket:
-            return previous_state
-        return None
+            next_bucket += _BUCKET_DURATION
 
     def _is_dense_symbol(self, symbol_key: tuple[str, str]) -> bool:
         return (
@@ -834,7 +798,7 @@ class ClosedMarketStatePublisher:
         for key in tuple(self._incomplete_buckets):
             if (
                 key not in self._accumulators_by_bucket
-                and key[2] + timedelta(seconds=_BUCKET_SECONDS) <= durable_watermark
+                and key[2] + _BUCKET_DURATION <= durable_watermark
             ):
                 self._incomplete_buckets.pop(key, None)
 
@@ -933,7 +897,7 @@ class ClosedMarketStatePublisher:
 
 def _bucket_deadline(key: _BucketKey) -> _BucketDeadline:
     return (
-        key[2] + timedelta(seconds=_BUCKET_SECONDS),
+        key[2] + _BUCKET_DURATION,
         key[1],
         key[0],
         key,

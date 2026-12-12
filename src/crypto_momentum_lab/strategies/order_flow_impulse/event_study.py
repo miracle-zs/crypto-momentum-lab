@@ -1,5 +1,5 @@
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -170,6 +170,9 @@ def _candidate_at(
     index: int,
     config: OrderFlowImpulseConfig,
 ) -> tuple[OrderFlowDirection, Decimal] | None:
+    impulse_return = qualifying_return(states, index, config)
+    if impulse_return is None:
+        return None
     impulse = _impulse_window(states, index, config)
     baseline = _baseline_window(states, index, config)
     breakout = _breakout_window(states, index, config)
@@ -179,7 +182,6 @@ def _candidate_at(
     if metrics is None:
         return None
     (
-        impulse_return,
         aggressive_imbalance,
         _baseline_notional,
         notional_intensity,
@@ -247,13 +249,13 @@ def _build_event(
 ) -> OrderFlowImpulseEvent | None:
     impulse = _impulse_window(states, trigger_index, config)
     baseline = _baseline_window(states, trigger_index, config)
-    if impulse is None or baseline is None:
+    impulse_return = qualifying_return(states, trigger_index, config)
+    if impulse is None or baseline is None or impulse_return is None:
         return None
     metrics = _impulse_metrics(impulse, baseline)
     if metrics is None:
         return None
     (
-        impulse_return,
         aggressive_imbalance,
         baseline_notional,
         notional_intensity,
@@ -420,12 +422,14 @@ def _breakout_window(
     return window
 
 
-def _impulse_metrics(
-    impulse: tuple[MarketState15s, ...],
-    baseline: tuple[MarketState15s, ...],
-) -> tuple[Decimal, Decimal, Decimal, Decimal] | None:
-    start_price = _state_price(impulse[0])
-    end_price = _state_price(impulse[-1])
+def qualifying_return(
+    states: Sequence[MarketState15s], index: int, config: OrderFlowImpulseConfig
+) -> Decimal | None:
+    start = index - config.impulse_window_buckets + 1
+    if start < 0:
+        return None
+    start_price = _state_price(states[start])
+    end_price = _state_price(states[index])
     if (
         start_price is None
         or end_price is None
@@ -434,6 +438,14 @@ def _impulse_metrics(
         or start_price <= 0
     ):
         return None
+    change = (end_price - start_price) / start_price
+    return change if abs(change) >= config.min_return_pct else None
+
+
+def _impulse_metrics(
+    impulse: tuple[MarketState15s, ...],
+    baseline: tuple[MarketState15s, ...],
+) -> tuple[Decimal, Decimal, Decimal] | None:
     baseline_total = sum(
         (state.trade_notional for state in baseline),
         Decimal("0"),
@@ -454,7 +466,6 @@ def _impulse_metrics(
         Decimal("0"),
     )
     return (
-        (end_price - start_price) / start_price,
         _aggressive_imbalance(aggressive_buy_notional, aggressive_sell_notional),
         baseline_notional,
         impulse_notional / baseline_notional,

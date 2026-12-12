@@ -10,6 +10,7 @@ from sqlalchemy import (
     Index,
     Numeric,
     String,
+    literal,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -164,3 +165,24 @@ class LiveOrderRow(Base):
             "batch_id",
         ),
     )
+
+
+# A generic prepared plan needs these fixed statuses to prove the index predicate.
+OPEN_ORDER = LiveOrderRow.status.not_in(
+    [
+        literal(status, literal_execute=True)
+        for status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED")
+    ]
+)
+Index(
+    "idx_live_orders_open",
+    LiveOrderRow.environment,
+    LiveOrderRow.account_label,
+    postgresql_where=OPEN_ORDER,
+)
+Index(
+    "idx_live_orders_recent",
+    LiveOrderRow.environment,
+    LiveOrderRow.account_label,
+    LiveOrderRow.updated_at,
+)

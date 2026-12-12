@@ -100,10 +100,17 @@ def test_volume_filter_does_not_recompute_impossible_historical_candidates(
     decision = strategy.on_market_state(states[-1])
 
     assert decision.signals == ()
-    # With 140 required buckets, only 17 detection points in this 156-state
-    # buffer can possibly pass the volume filter. Earlier impulse calculations
-    # cannot contribute either a signal or an accepted-event cooldown.
-    assert len(candidate_calls) <= 17
+    # Flat prices at the trigger rule out the entire historical scan.
+    assert candidate_calls == []
+
+
+def test_return_filter_checks_trigger_before_final_confirmation() -> None:
+    strategy = _strategy(confirmation_buckets=2)
+    # The final three buckets move less than 1%, but the trigger moved 2%.
+    confirmation = _state(7, Decimal("101.50"), buy=Decimal("90"))
+    decision = _last_decision(strategy, (*_impulse_states(), confirmation))
+    assert len(decision.signals) == 1
+    assert decision.signals[0].side is StrategySide.LONG
 
 
 def test_orderflow_impulse_checkpoint_omits_market_buffer_payload() -> None:
@@ -197,6 +204,7 @@ def test_orderflow_impulse_resets_symbol_after_a_market_data_gap() -> None:
 def _strategy(
     *,
     min_notional_5m_vs_30m: Decimal = Decimal("0"),
+    confirmation_buckets: int = 1,
 ) -> OrderFlowImpulseRuntimeStrategy:
     config = OrderFlowImpulseRuntimeConfig(
         event_config=OrderFlowImpulseConfig(
@@ -206,7 +214,7 @@ def _strategy(
             min_return_pct=Decimal("0.01"),
             min_aggressive_imbalance=Decimal("0.50"),
             min_notional_intensity=Decimal("2"),
-            confirmation_buckets=1,
+            confirmation_buckets=confirmation_buckets,
             cooldown_buckets=2,
             forward_horizon_buckets=(1,),
             min_notional_5m_vs_30m=min_notional_5m_vs_30m,

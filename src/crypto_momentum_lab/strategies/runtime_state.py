@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -32,10 +32,10 @@ class StrategyRuntimeState:
     ) -> deque[MarketState15s]:
         if max_buffer_length <= 0:
             raise ValueError("max_buffer_length must be positive")
-        buffer = self.buffers.setdefault(
-            state.symbol,
-            deque(maxlen=max_buffer_length),
-        )
+        buffer = self.buffers.get(state.symbol)
+        if buffer is None:
+            buffer = deque(maxlen=max_buffer_length)
+            self.buffers[state.symbol] = buffer
         buffer.append(state)
         self.warmup[state.symbol] = len(buffer)
         return buffer
@@ -97,7 +97,7 @@ def evaluate_buffered_state[EventT](
     warmup_buckets: int,
     max_buffer_length: int,
     cooldown_buckets: int,
-    find_event: Callable[[tuple[MarketState15s, ...], MarketState15s], EventT | None],
+    find_event: Callable[[Sequence[MarketState15s], MarketState15s], EventT | None],
     build_signal_and_candidate: Callable[
         [EventT, datetime], tuple[StrategySignal, OrderIntentCandidate]
     ],
@@ -156,7 +156,7 @@ def evaluate_buffered_state[EventT](
             ),
         )
 
-    event = find_event(tuple(buffer), state)
+    event = find_event(buffer, state)
     if event is None:
         return StrategyDecision(
             signals=(),

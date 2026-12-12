@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased
 from crypto_momentum_lab.domain.account.models import AccountFillEvent
 from crypto_momentum_lab.domain.market.models import MarketState15s
 from crypto_momentum_lab.domain.risk.models import RiskConfigSnapshot
+from crypto_momentum_lab.next_gen.db_models import OPEN_ORDER, LiveOrderRow
 from crypto_momentum_lab.next_gen.models import Order, OrderStatus, PositionBatch
 from crypto_momentum_lab.next_gen.sizing import EntrySizingSnapshot
 from crypto_momentum_lab.persistence.postgres.models import (
@@ -421,19 +422,13 @@ class PostgresTradingRepository:
     async def _load_orders(
         self, environment: str, account_label: str, *, batch_id: str | None = None
     ) -> list[Order]:
-        condition = (
-            "batch_id = :batch_id"
-            if batch_id is not None
-            else "status NOT IN ('FILLED', 'CANCELED', 'REJECTED', 'EXPIRED')"
+        statement = select(LiveOrderRow).where(
+            LiveOrderRow.environment == environment,
+            LiveOrderRow.account_label == account_label,
+            LiveOrderRow.batch_id == batch_id if batch_id is not None else OPEN_ORDER,
         )
         async with self._engine.connect() as conn:
-            result = await conn.execute(
-                text(
-                    "SELECT * FROM live_orders WHERE environment = :env "
-                    "AND account_label = :acc AND " + condition
-                ),
-                {"env": environment, "acc": account_label, "batch_id": batch_id},
-            )
+            result = await conn.execute(statement)
             return [_order_from_row(row) for row in result.mappings()]
 
     async def async_get_active_orders(

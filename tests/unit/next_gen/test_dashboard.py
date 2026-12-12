@@ -1,8 +1,46 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 from crypto_momentum_lab.next_gen.dashboard import NextGenDashboardQueries
+from crypto_momentum_lab.persistence.postgres.models import StrategyRuntimeEventRow
+
+
+async def test_fleet_reads_once_and_keeps_missing_account_in_manifest_order(
+    account_config,
+):
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    sessions = MagicMock()
+    session = sessions.return_value.__aenter__.return_value
+    session.scalars = AsyncMock(
+        return_value=[
+            StrategyRuntimeEventRow(
+                run_id="nextgen:live:a2",
+                occurred_at=now,
+                details={
+                    "ready": True,
+                    "halt_active": False,
+                    "strategy_name": account_config.strategy,
+                    "mode": "live",
+                    "entry_gate_open": True,
+                    "exit_gate_open": True,
+                },
+            )
+        ]
+    )
+    queries = NextGenDashboardQueries(
+        sessions,
+        (account_config, replace(account_config, label="a2")),
+        clock=lambda: now,
+    )
+    fleet = await queries.live_accounts()
+    session.scalars.assert_awaited_once()
+    assert [(a.account_label, a.readiness) for a in fleet.accounts] == [
+        ("a1", "UNKNOWN"),
+        ("a2", "READY"),
+    ]
 
 
 def test_exit_path_uses_decision_recorded_before_each_order():
