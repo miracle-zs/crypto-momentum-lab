@@ -66,6 +66,19 @@ class FlakyAggTradeHistory:
         return (_trade(11), _trade(12))
 
 
+async def test_contiguous_batch_reused_and_cursor_survives_duplicate_and_gap() -> None:
+    history = FakeAggTradeHistory((_trade(12),))
+    recoverer = AggTradeGapRecoverer(history)
+    batch = (_envelope(10), _envelope(11))
+    assert (await recoverer.expand(batch)).envelopes is batch
+
+    mixed = await recoverer.expand((_envelope(11), _envelope(13), _envelope(13)))
+    assert [item.exchange_sequence for item in mixed.envelopes] == ["12", "13"]
+    assert recoverer.metrics.duplicate_trade_count == 2
+    assert (await recoverer.expand([_envelope(13)])).envelopes == ()
+    assert len(history.calls) == 1
+
+
 async def test_recoverer_inserts_missing_trades_before_live_event() -> None:
     history = FakeAggTradeHistory((_trade(11), _trade(12)))
     recoverer = AggTradeGapRecoverer(history)
@@ -92,15 +105,23 @@ async def test_gap_followed_by_contiguous_trades_in_one_batch() -> None:
     result = await recoverer.expand((_envelope(13), _envelope(14), _envelope(15)))
 
     assert [item.exchange_sequence for item in result.envelopes] == [
-        "11", "12", "13", "14", "15"
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
     ]
     assert history.calls == [("BTCUSDT", 11, 2)]
     assert recoverer.metrics.detected_gap_count == 1
-    assert [item.exchange_sequence for item in (await recoverer.expand((_envelope(16),))).envelopes] == ["16"]
+    assert [
+        item.exchange_sequence
+        for item in (await recoverer.expand((_envelope(16),))).envelopes
+    ] == ["16"]
 
 
-async def test_failed_recovery_advances_cursor_to_avoid_repeating_one_gap_forever(
-) -> None:
+async def test_failed_recovery_advances_cursor_to_avoid_repeating_one_gap_forever() -> (
+    None
+):
     history = FlakyAggTradeHistory()
     recoverer = AggTradeGapRecoverer(history)
     await recoverer.expand((_envelope(10),))
@@ -210,7 +231,7 @@ async def test_recoverer_congestion_bypass_bypasses_network_without_error() -> N
     # Establish baseline trade 10
     await recoverer.expand((_envelope(10),))
 
-    # Next envelope has gap (11, 12 missing) and triggers network bypass (queue congestion)
+    # Congestion bypasses recovery of missing trades 11 and 12.
     result = await recoverer.expand((_envelope(13),), bypass_network=True)
 
     assert [item.exchange_sequence for item in result.envelopes] == ["13"]

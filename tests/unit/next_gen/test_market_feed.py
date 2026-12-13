@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import replace
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -105,7 +106,17 @@ async def test_market_feed_hub_dispatch() -> None:
 
 
 @pytest.mark.asyncio
-async def test_market_feed_run_with_mock_connector() -> None:
+@pytest.mark.parametrize(
+    ("url", "compression"),
+    [
+        ("ws://market-data:8766", None),
+        ("ws://127.0.0.1:8766", None),
+        ("wss://market-data.example.org", "deflate"),
+    ],
+)
+async def test_market_feed_connection_and_dispatch(
+    monkeypatch: pytest.MonkeyPatch, url: str, compression: str | None
+) -> None:
     received_bars: list[MarketState15s] = []
     stop_event = asyncio.Event()
 
@@ -134,18 +145,22 @@ async def test_market_feed_run_with_mock_connector() -> None:
         async def close(self) -> None:
             pass
 
-    async def mock_connector(url: str) -> MockWSStream:
-        return MockWSStream()
+    connect = AsyncMock(return_value=MockWSStream())
+    monkeypatch.setattr(
+        "crypto_momentum_lab.next_gen.market_feed.websockets.connect", connect
+    )
 
     feed = MarketDataFeed(
         symbols=["BTCUSDT"],
         on_market_state=received_bars.append,
-        ws_connector=mock_connector,
+        hub_url=url,
         initial_backoff=0.01,
     )
 
     await feed.run(stop_event=stop_event)
 
+    connect.assert_awaited_once()
+    assert connect.await_args.kwargs["compression"] == compression
     assert len(received_bars) == 1
     assert received_bars[0].close_price == Decimal("65050")
     await feed.close()

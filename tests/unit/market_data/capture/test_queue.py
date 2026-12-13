@@ -201,3 +201,37 @@ async def test_queue_delays_realtime_book_ticker_and_emits_latest_value(
     assert item.raw_payload == latest.raw_payload
     queue.task_done(item)
     await queue.close()
+
+
+async def test_batch_keeps_latest_quote_size_until_ack(
+    raw_envelope: RawEnvelope,
+) -> None:
+    queue = BoundedEnvelopeQueue(
+        max_events=3,
+        max_bytes=100,
+        coalescing_streams=frozenset({CaptureStream.BOOK_TICKER}),
+    )
+    quote = replace(
+        raw_envelope, stream=CaptureStream.BOOK_TICKER, raw_payload_size_bytes=10
+    )
+    trade = replace(
+        raw_envelope, stream=CaptureStream.AGG_TRADE, raw_payload_size_bytes=20
+    )
+    latest = replace(quote, raw_payload_size_bytes=50)
+    for envelope in (quote, trade, latest, trade):
+        await queue.put_nowait(envelope)
+
+    batch = await queue.get_batch(2)
+    assert batch.envelopes == (latest, trade)
+    assert batch.encoded_size == 70
+    assert queue.current_bytes == 90
+    with pytest.raises(CaptureQueueFull):
+        await queue.put_nowait(trade)
+    queue.batch_done(batch)
+    assert queue.current_bytes == 20
+
+    remaining = await queue.get_batch(3)
+    assert remaining.envelopes == (trade,)
+    queue.batch_done(remaining)
+    await queue.join()
+    assert queue.current_bytes == 0

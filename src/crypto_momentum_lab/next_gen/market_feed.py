@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import structlog
 import websockets
@@ -55,6 +56,12 @@ class MarketDataFeed:
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         """持续运行行情推流接收循环，支持自动重连与优雅停机"""
         target_url = self.hub_url
+        local_hub = urlsplit(target_url).hostname in {
+            "market-data",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }
         log.info(
             "market_feed_starting",
             source="hub",
@@ -70,6 +77,9 @@ class MarketDataFeed:
                 else:
                     self._ws = await websockets.connect(
                         target_url,
+                        # The local Hub would otherwise deflate the same batch
+                        # separately for each strategy connection.
+                        compression=None if local_hub else "deflate",
                         ping_interval=20,
                         ping_timeout=20,
                         close_timeout=10,

@@ -549,8 +549,9 @@ async def test_recovery_type_error_does_not_retry_without_bypass_argument(raw_en
         envelope_recovery=recovery,
     )
     await coordinator.submit(raw_envelope)
-    envelope = await queue.get()
+    batch = await queue.get_batch(10)
     with pytest.raises(TypeError, match="invalid recovery payload"):
-        await coordinator._process_batch((envelope,))
+        await coordinator._process_batch(batch)
+    assert queue.current_bytes == 0
     assert recovery.bypass_calls == [False]
     await queue.join()

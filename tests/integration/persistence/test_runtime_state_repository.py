@@ -37,7 +37,9 @@ async def runtime_state_repository(
     engine = create_async_database_engine(async_database_url)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     day = datetime(2026, 7, 3, tzinfo=UTC)
-    await ensure_runtime_state_partitions(factory, from_at=day, through=day + timedelta(days=1))
+    await ensure_runtime_state_partitions(
+        factory, from_at=day, through=day + timedelta(days=1)
+    )
     async with factory() as session:
         async with session.begin():
             await session.execute(delete(RuntimeMarketStateGapRow))
@@ -180,6 +182,41 @@ async def test_event_backed_state_replaces_synthetic_duplicate(
 
     assert rows[0].trade_count == state.trade_count
     assert rows[0].close_price == state.close_price
+
+
+async def test_conflict_rolls_back_mixed_inserts_and_synthetic_replacements(
+    runtime_state_repository: PostgresRuntimeMarketStateRepository,
+) -> None:
+    repo = runtime_state_repository
+    first, second, third = (fixture_state("BTCUSDT", index) for index in range(3))
+    watermark = third.bucket_end
+    sequence = RuntimeStateSequenceRange(1, 3)
+    await repo.save_closed_states(
+        (replace(first, source_event_count=0, trade_count=0),),
+        source_watermark_at=watermark,
+        sequence_range=RuntimeStateSequenceRange(),
+    )
+    await repo.save_closed_states(
+        (second,), source_watermark_at=watermark, sequence_range=sequence
+    )
+    with pytest.raises(ValueError, match="runtime market state conflict"):
+        await repo.save_closed_states(
+            (first, third, replace(second, close_price=Decimal("105"))),
+            source_watermark_at=watermark,
+            sequence_range=sequence,
+        )
+    rows = await repo.load_after(
+        environment="research", cursor=RuntimeStateCursor(), limit=10
+    )
+    assert [row.trade_count for row in rows] == [0, second.trade_count]
+
+    await repo.save_closed_states(
+        (first, second, third), source_watermark_at=watermark, sequence_range=sequence
+    )
+    rows = await repo.load_after(
+        environment="research", cursor=RuntimeStateCursor(), limit=10
+    )
+    assert [row.trade_count for row in rows] == [2, 2, 2]
 
 
 async def test_mark_incomplete_invalidates_existing_runtime_state(

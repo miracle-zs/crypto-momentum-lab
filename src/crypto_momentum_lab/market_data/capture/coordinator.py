@@ -13,7 +13,10 @@ from crypto_momentum_lab.domain.market.models import (
     RawEnvelope,
 )
 from crypto_momentum_lab.domain.market.ports import RawArchive
-from crypto_momentum_lab.market_data.capture.queue import BoundedEnvelopeQueue
+from crypto_momentum_lab.market_data.capture.queue import (
+    BoundedEnvelopeQueue,
+    EnvelopeBatch,
+)
 
 
 class QualityTracker(Protocol):
@@ -146,24 +149,20 @@ class CaptureCoordinator:
     async def run(self) -> None:
         while not self._stopping or self._queue.size:
             try:
-                envelope = await asyncio.wait_for(self._queue.get(), timeout=0.1)
+                batch = await asyncio.wait_for(
+                    self._queue.get_batch(self._max_archive_batch_size), timeout=0.1
+                )
             except TimeoutError:
                 continue
-            batch = [envelope]
-            while len(batch) < self._max_archive_batch_size:
-                next_envelope = self._queue.get_nowait()
-                if next_envelope is None:
-                    break
-                batch.append(next_envelope)
-            await self._process_batch(tuple(batch))
+            await self._process_batch(batch)
 
-    async def _process_batch(self, batch: tuple[RawEnvelope, ...]) -> None:
+    async def _process_batch(self, batch: EnvelopeBatch) -> None:
         try:
-            processing_batch = batch
+            processing_batch = batch.envelopes
             if self._envelope_recovery is not None:
                 bypass = self._queue.size > self._recovery_bypass_queue_threshold
                 recovery = await self._envelope_recovery.expand(
-                    batch, bypass_network=bypass
+                    batch.envelopes, bypass_network=bypass
                 )
                 processing_batch = recovery.envelopes
                 await self._publish_gaps(recovery.unrecovered_gaps)
@@ -213,8 +212,7 @@ class CaptureCoordinator:
                 processing_batch,
             )
         finally:
-            for envelope in batch:
-                self._queue.task_done(envelope)
+            self._queue.batch_done(batch)
 
     async def _archive_envelope(
         self, envelope: RawEnvelope, quality_events: tuple[QualityEvent, ...]

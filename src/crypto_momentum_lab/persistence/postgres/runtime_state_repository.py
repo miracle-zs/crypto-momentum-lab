@@ -4,12 +4,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
 
-from sqlalchemy import func, or_, select, tuple_, update
+from sqlalchemy import Table, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from crypto_momentum_lab.domain.market.market_book import (
-    compute_market_state_hash,
+    compute_market_payload_hash,
 )
 from crypto_momentum_lab.domain.market.models import AggTradeGap, MarketState15s
 from crypto_momentum_lab.domain.market.runtime_state_models import (
@@ -192,7 +192,8 @@ class PostgresRuntimeMarketStateRepository:
                 await _insert_many_idempotent(session, values)
                 revision_values = []
                 for state in adjusted_states:
-                    content_hash = compute_market_state_hash(state)
+                    payload = market_state_to_payload(state)
+                    content_hash = compute_market_payload_hash(payload)
                     revision_values.append(
                         {
                             "revision_id": (
@@ -209,7 +210,7 @@ class PostgresRuntimeMarketStateRepository:
                             "source_epoch": f"seq_{sequence_range.minimum or 0}",
                             "visibility_mode": "decision_visible",
                             "is_canonical": state.data_complete,
-                            "payload": market_state_to_payload(state),
+                            "payload": payload,
                             "lineage": {
                                 "source_watermark_at": source_watermark_at.isoformat()
                             },
@@ -280,7 +281,8 @@ class PostgresRuntimeMarketStateRepository:
                 revision_values = []
                 for row in updated_rows:
                     state = market_state_from_row(row)
-                    content_hash = compute_market_state_hash(state)
+                    payload = market_state_to_payload(state)
+                    content_hash = compute_market_payload_hash(payload)
                     revision_values.append(
                         {
                             "revision_id": (
@@ -297,7 +299,7 @@ class PostgresRuntimeMarketStateRepository:
                             "source_epoch": f"gap_{inserted}",
                             "visibility_mode": "decision_visible",
                             "is_canonical": False,
-                            "payload": market_state_to_payload(state),
+                            "payload": payload,
                             "lineage": {
                                 "gap_id": str(inserted),
                                 "gap_previous_event_at": (
@@ -375,9 +377,10 @@ async def _insert_revision_refs_idempotent(
     values: list[dict[str, object]],
 ) -> None:
     """Keep revision-reference inserts below asyncpg's bind-parameter limit."""
+    table = cast(Table, MarketRevisionRefRow.__table__)
     for start in range(0, len(values), _MAX_RUNTIME_STATE_INSERT_ROWS):
         await session.execute(
-            insert(MarketRevisionRefRow.__table__).on_conflict_do_nothing(),
+            insert(table).on_conflict_do_nothing(),
             values[start : start + _MAX_RUNTIME_STATE_INSERT_ROWS],
         )
 
@@ -386,23 +389,43 @@ async def _insert_batch_idempotent(
     session: AsyncSession,
     values: list[dict[str, object]],
 ) -> None:
+    table = cast(Table, RuntimeMarketState15sRow.__table__)
+    statement = insert(table)
+    incoming = statement.excluded
+    # Only an event-backed state can replace a synthetic bucket. Other
+    # conflicts stay out of RETURNING for the strict comparison below.
     inserted_rows = await session.execute(
-        insert(RuntimeMarketState15sRow.__table__)
-        .on_conflict_do_nothing()
-        .returning(
+        statement.on_conflict_do_update(
+            index_elements=[table.c.environment, table.c.symbol, table.c.bucket_start],
+            set_={
+                column.name: incoming[column.name]
+                for column in table.columns
+                if not column.primary_key and column.name != "created_at"
+            },
+            where=(
+                (table.c.source_event_count == 0)
+                & table.c.input_sequence_min.is_(None)
+                & table.c.input_sequence_max.is_(None)
+                & (
+                    (incoming.source_event_count != 0)
+                    | incoming.input_sequence_min.is_not(None)
+                    | incoming.input_sequence_max.is_not(None)
+                )
+            ),
+        ).returning(
             RuntimeMarketState15sRow.environment,
             RuntimeMarketState15sRow.symbol,
             RuntimeMarketState15sRow.bucket_start,
         ),
         values,
     )
-    inserted_keys: set[_RuntimeStateKey] = {
-        cast(_RuntimeStateKey, tuple(row)) for row in inserted_rows.all()
-    }
+    written = inserted_rows.all()
+    # validate_closed_states guarantees unique input keys.
+    if len(written) == len(values):
+        return
+    inserted_keys = {cast(_RuntimeStateKey, tuple(row)) for row in written}
     keys: set[_RuntimeStateKey] = {_runtime_state_key(item) for item in values}
     missing_keys = keys - inserted_keys
-    if not missing_keys:
-        return
 
     existing_rows = (
         await session.scalars(
@@ -432,9 +455,8 @@ async def _insert_batch_idempotent(
         )
         existing_values = {name: getattr(existing, name) for name in compare_keys}
         new_values = {name: item[name] for name in compare_keys}
-        if (
-            _normalize_for_compare(existing_values)
-            != _normalize_for_compare(new_values)
+        if _normalize_for_compare(existing_values) != _normalize_for_compare(
+            new_values
         ):
             incoming_is_synthetic = _is_synthetic_runtime_state_values(item)
             existing_is_synthetic = _is_synthetic_runtime_state_row(existing)
@@ -443,28 +465,6 @@ async def _insert_batch_idempotent(
                 # bucket that already has event-backed data.  The event-backed
                 # row is authoritative; never let a zero-event carry-forward
                 # row replace it or poison the durable writer queue.
-                continue
-            if existing_is_synthetic and not incoming_is_synthetic:
-                # If the zero-event row won the race, replace it with the
-                # event-backed state so a later rewarm is lossless.
-                update_values = {
-                    name: value
-                    for name, value in item.items()
-                    if name
-                    not in {"environment", "symbol", "bucket_start", "created_at"}
-                }
-                await session.execute(
-                    update(RuntimeMarketState15sRow)
-                    .where(
-                        RuntimeMarketState15sRow.environment == key[0],
-                        RuntimeMarketState15sRow.symbol == key[1],
-                        RuntimeMarketState15sRow.bucket_start == key[2],
-                        RuntimeMarketState15sRow.source_event_count == 0,
-                        RuntimeMarketState15sRow.input_sequence_min.is_(None),
-                        RuntimeMarketState15sRow.input_sequence_max.is_(None),
-                    )
-                    .values(update_values)
-                )
                 continue
             raise ValueError("runtime market state conflict")
 

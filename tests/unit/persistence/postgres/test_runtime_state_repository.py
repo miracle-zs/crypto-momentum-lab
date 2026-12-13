@@ -6,11 +6,18 @@ from unittest.mock import AsyncMock
 import pytest
 
 import crypto_momentum_lab.persistence.postgres.runtime_state_repository as repository
+from crypto_momentum_lab.domain.market.market_book import compute_market_state_hash
 from crypto_momentum_lab.domain.market.models import MarketState15s
 from crypto_momentum_lab.persistence.postgres.runtime_state_repository import (
     runtime_state_row,
     validate_closed_states,
 )
+
+
+def test_market_revision_hash_matches_stored_format() -> None:
+    assert compute_market_state_hash(fixture_state("BTCUSDT", 0)) == (
+        "1c132b016e1fe40c1b25d71ea4189ee84038a6dc0f5179af6739c1c8c92405c0"
+    )
 
 
 def test_runtime_state_row_preserves_market_state_values() -> None:
@@ -60,7 +67,9 @@ def test_validate_closed_states_rejects_naive_timestamp() -> None:
 
 
 @pytest.mark.asyncio
-async def test_revision_reference_inserts_are_chunked_at_the_database_safe_limit() -> None:
+async def test_revision_reference_inserts_are_chunked_at_the_database_safe_limit() -> (
+    None
+):
     session = AsyncMock()
     values = [{"revision_id": str(index)} for index in range(501)]
 

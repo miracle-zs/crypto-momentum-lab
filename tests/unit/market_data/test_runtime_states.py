@@ -71,6 +71,25 @@ async def test_publisher_closes_only_buckets_behind_watermark() -> None:
     assert publisher.metrics.closed_state_count == 2
 
 
+async def test_late_trade_does_not_move_dense_bucket_cursor_backwards() -> None:
+    repository = FakeRuntimeStateRepository()
+    publisher = ClosedMarketStatePublisher(
+        repository=repository,
+        config=ClosedMarketStatePublisherConfig(
+            realtime_closure_delay_seconds=15, durable_closure_delay_seconds=15
+        ),
+    )
+    publisher.set_expected_symbols({"BTCUSDT"})
+    for sequence, bucket in enumerate((0, 1, 0, 1, 4), start=1):
+        await publisher.observe_realtime(
+            fixture_trade(bucket, price=str(100 + sequence), sequence=sequence)
+        )
+    assert [
+        (state.bucket_start.second, state.trade_count, state.close_price)
+        for state in repository.saved_states
+    ] == [(0, 2, Decimal("103")), (15, 2, Decimal("104")), (30, 0, Decimal("104"))]
+
+
 async def test_publisher_materializes_empty_bucket_for_expected_quiet_symbol() -> None:
     repository = FakeRuntimeStateRepository()
     publisher = ClosedMarketStatePublisher(

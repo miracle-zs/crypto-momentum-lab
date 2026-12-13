@@ -19,6 +19,12 @@ class _QueueItem:
     coalesce_key: Hashable | None
 
 
+@dataclass(frozen=True, slots=True)
+class EnvelopeBatch:
+    envelopes: tuple[RawEnvelope, ...]
+    encoded_size: int
+
+
 class BoundedEnvelopeQueue:
     """A bounded ingress queue with optional latest-value coalescing.
 
@@ -225,19 +231,42 @@ class BoundedEnvelopeQueue:
         self._observe_high_watermark_locked()
         return None
 
-    async def get(self) -> RawEnvelope:
-        envelope = self._take_item(await self._queue.get())
+    async def get_batch(self, limit: int) -> EnvelopeBatch:
+        """Wait for one item, then drain the available FIFO prefix without waiting."""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        item = await self._queue.get()
+        count = min(limit, self._queue.qsize() + 1)
+        envelopes: list[RawEnvelope] = []
+        size = 0
+        for index in range(count):
+            if index:
+                item = self._queue.get_nowait()
+            item = self._take_item(item)
+            envelopes.append(item.envelope)
+            size += item.encoded_size
         self._capacity_available.set()
-        return envelope
+        return EnvelopeBatch(tuple(envelopes), size)
+
+    def batch_done(self, batch: EnvelopeBatch) -> None:
+        self._current_bytes -= batch.encoded_size
+        for _ in batch.envelopes:
+            self._queue.task_done()
+        self._capacity_available.set()
+
+    async def get(self) -> RawEnvelope:
+        item = self._take_item(await self._queue.get())
+        self._capacity_available.set()
+        return item.envelope
 
     def get_nowait(self) -> RawEnvelope | None:
         try:
             item = self._queue.get_nowait()
         except asyncio.QueueEmpty:
             return None
-        envelope = self._take_item(item)
+        item = self._take_item(item)
         self._capacity_available.set()
-        return envelope
+        return item.envelope
 
     def task_done(self, envelope: RawEnvelope) -> None:
         self._current_bytes -= _encoded_payload_size(envelope)
@@ -266,11 +295,10 @@ class BoundedEnvelopeQueue:
             for item in buffered:
                 self._enqueue_item_locked(item)
 
-    def _take_item(self, item: _QueueItem) -> RawEnvelope:
+    def _take_item(self, item: _QueueItem) -> _QueueItem:
         if item.coalesce_key is not None:
-            latest = self._pending_by_key.pop(item.coalesce_key, item)
-            item = latest
-        return item.envelope
+            return self._pending_by_key.pop(item.coalesce_key)
+        return item
 
     async def _flush_coalesced(self, key: Hashable) -> None:
         try:

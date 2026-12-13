@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import fields
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
@@ -25,6 +24,7 @@ from crypto_momentum_lab.domain.market.revision_models import (
     MarketVisibilityMode,
     require_utc,
 )
+from crypto_momentum_lab.domain.market.state_codec import market_state_to_payload
 
 
 class RevisionConflictError(Exception):
@@ -45,15 +45,11 @@ class UnreproducibleError(Exception):
 
 def compute_market_state_hash(state: MarketState15s) -> str:
     """Calculates a deterministic SHA256 hash of a normalized MarketState15s payload."""
-    payload: dict[str, JsonValue] = {}
-    for f in fields(MarketState15s):
-        val = getattr(state, f.name)
-        if isinstance(val, Decimal):
-            payload[f.name] = str(val)
-        elif isinstance(val, datetime):
-            payload[f.name] = val.isoformat()
-        else:
-            payload[f.name] = val
+    return compute_market_payload_hash(market_state_to_payload(state))
+
+
+def compute_market_payload_hash(payload: dict[str, object]) -> str:
+    """Hash the exact JSON payload stored in a market revision."""
     dumped = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
 

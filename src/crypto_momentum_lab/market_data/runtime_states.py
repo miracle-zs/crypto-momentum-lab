@@ -16,7 +16,6 @@ from crypto_momentum_lab.domain.market.models import (
     MarketState15s,
     NormalizedAggTrade,
     NormalizedBookTicker,
-    NormalizedMarketEvent,
     RawEnvelope,
 )
 from crypto_momentum_lab.domain.market.runtime_state_models import (
@@ -509,8 +508,17 @@ class ClosedMarketStatePublisher:
         # realtime and durable consumers observe the same dense clock.
         self._materialize_empty_buckets_through(realtime_watermark)
 
-        key = _bucket_key(event)
-        bucket_end = key[2] + _BUCKET_DURATION
+        symbol_key = (event.environment, event.symbol)
+        last_bucket = self._last_materialized_bucket_by_symbol.get(symbol_key)
+        if (
+            last_bucket is not None
+            and last_bucket <= event.event_at < last_bucket + _BUCKET_DURATION
+        ):
+            bucket_start = last_bucket
+        else:
+            bucket_start = bucket_start_15s(event.event_at)
+        key = (event.environment, event.symbol, bucket_start)
+        bucket_end = bucket_start + _BUCKET_DURATION
         counters.observe_normalized(past_end=self._max_seen_event_at - bucket_end)
         # The durable watermark is the point after which the event can no
         # longer be incorporated into the audit row. Events between the two
@@ -539,7 +547,6 @@ class ClosedMarketStatePublisher:
                     )
             return
 
-        symbol_key = (event.environment, event.symbol)
         if symbol_key not in self._observed_symbol_keys:
             self._observed_symbol_keys.add(symbol_key)
             self._next_empty_bucket_end = None
@@ -551,7 +558,8 @@ class ClosedMarketStatePublisher:
             )
             accumulator = MarketState15sAccumulator.for_bucket(event)
             self._activate_accumulator(key, accumulator)
-        self._remember_materialized_bucket(key)
+        if last_bucket is None or bucket_start > last_bucket:
+            self._last_materialized_bucket_by_symbol[symbol_key] = bucket_start
 
         if isinstance(event, NormalizedBookTicker):
             # A closed 15-second state only needs the latest executable quote
@@ -746,12 +754,6 @@ class ClosedMarketStatePublisher:
         deadline = _bucket_deadline(key)
         heapq.heappush(self._realtime_deadlines, deadline)
         heapq.heappush(self._durable_deadlines, deadline)
-
-    def _remember_materialized_bucket(self, key: _BucketKey) -> None:
-        symbol_key = (key[0], key[1])
-        last_bucket = self._last_materialized_bucket_by_symbol.get(symbol_key)
-        if last_bucket is None or key[2] > last_bucket:
-            self._last_materialized_bucket_by_symbol[symbol_key] = key[2]
 
     async def _build_snapshots(
         self,
@@ -972,11 +974,3 @@ def _pop_ready_keys(
         if key in active_keys:
             ready.append(key)
     return tuple(ready)
-
-
-def _bucket_key(event: NormalizedMarketEvent) -> _BucketKey:
-    return (
-        event.environment,
-        event.symbol,
-        bucket_start_15s(event.event_at),
-    )

@@ -121,11 +121,15 @@ class StreamQualityTracker:
                     )
                 )
 
-        self._observed[key] = _ObservedState(
-            last_exchange_sequence=envelope.exchange_sequence,
-            last_exchange_event_at=envelope.exchange_event_at,
-            last_payload=envelope.raw_payload,
-        )
+            previous.last_exchange_sequence = envelope.exchange_sequence
+            previous.last_exchange_event_at = envelope.exchange_event_at
+            previous.last_payload = envelope.raw_payload
+        else:
+            self._observed[key] = _ObservedState(
+                last_exchange_sequence=envelope.exchange_sequence,
+                last_exchange_event_at=envelope.exchange_event_at,
+                last_payload=envelope.raw_payload,
+            )
         return tuple(events)
 
     def observe_lifecycle(

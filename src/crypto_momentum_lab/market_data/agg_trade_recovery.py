@@ -133,9 +133,7 @@ class AggTradeGapRecoverer:
         normalized = frozenset(symbol.upper() for symbol in symbols)
         self._monitored_symbols = normalized
         self._last_seen = {
-            key: seen
-            for key, seen in self._last_seen.items()
-            if key[1] in normalized
+            key: seen for key, seen in self._last_seen.items() if key[1] in normalized
         }
 
     async def expand(
@@ -144,24 +142,23 @@ class AggTradeGapRecoverer:
         *,
         bypass_network: bool = False,
     ) -> AggTradeRecoveryBatch:
-        accepted_indices: set[int] = set()
+        duplicate_indices: set[int] = set()
         requests: list[_GapRequest] = []
         for index, envelope in enumerate(batch):
             parsed = agg_trade_identity(envelope)
             if parsed is None:
-                accepted_indices.add(index)
                 continue
             key, current_id, event_at = parsed
             if (
                 self._monitored_symbols is not None
                 and key[1] not in self._monitored_symbols
             ):
-                accepted_indices.add(index)
                 continue
             previous = self._last_seen.get(key)
             if previous is not None:
                 if current_id <= previous.aggregate_trade_id:
                     self._duplicate_trade_count += 1
+                    duplicate_indices.add(index)
                     continue
                 if current_id > previous.aggregate_trade_id + 1:
                     self._detected_gap_count += 1
@@ -178,7 +175,9 @@ class AggTradeGapRecoverer:
                 event_at,
                 envelope.connection_session_id,
             )
-            accepted_indices.add(index)
+
+        if not requests and not duplicate_indices:
+            return AggTradeRecoveryBatch(tuple(batch), ())
 
         async def _timed_recover(request: _GapRequest) -> _RecoveryResult:
             started_at = time.monotonic()
@@ -281,7 +280,7 @@ class AggTradeGapRecoverer:
         envelopes: list[RawEnvelope] = []
         for index, envelope in enumerate(batch):
             envelopes.extend(recovered_before.get(index, ()))
-            if index in accepted_indices:
+            if index not in duplicate_indices:
                 envelopes.append(envelope)
         return AggTradeRecoveryBatch(tuple(envelopes), tuple(gaps))
 
