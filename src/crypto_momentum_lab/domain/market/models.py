@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
@@ -389,9 +389,7 @@ class MarketState15s:
             self.closed_kline_1m_open_price,
             self.closed_kline_1m_close_price,
         )
-        if any(field is not None for field in kline_fields) and not all(
-            field is not None for field in kline_fields
-        ):
+        if kline_fields.count(None) not in (0, len(kline_fields)):
             raise ValueError("closed 1m kline fields must be complete")
         if self.closed_kline_1m_open_time is not None and not _is_aware(
             self.closed_kline_1m_open_time
@@ -404,7 +402,9 @@ class MarketState15s:
 
 
 def _is_aware(value: datetime) -> bool:
-    return value.tzinfo is not None and value.utcoffset() is not None
+    return value.tzinfo is UTC or (
+        value.tzinfo is not None and value.utcoffset() is not None
+    )
 
 
 def _require_aware(value: datetime, field_name: str) -> None:

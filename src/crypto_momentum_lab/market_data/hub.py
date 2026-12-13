@@ -19,6 +19,7 @@ from typing import cast
 from uuid import uuid4
 
 import structlog
+from pydantic_core import from_json
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
@@ -391,7 +392,7 @@ class MarketStateHub:
                 connection.recv(),
                 timeout=self._config.handshake_timeout_seconds,
             )
-            request = _decode_object(raw_message)
+            request = decode_hub_object(raw_message)
             if request.get("type") != _SUBSCRIBE_MESSAGE:
                 raise MarketStateHubProtocolError("invalid subscription message")
             environment = _require_string(request, "environment")
@@ -672,7 +673,7 @@ class WebSocketMarketStateSource:
                             last_sequence=self._last_sequence,
                         )
                     )
-                    ready = _decode_object(await connection.recv())
+                    ready = decode_hub_object(await connection.recv())
                     if ready.get("type") != _READY_MESSAGE:
                         raise MarketStateHubProtocolError(
                             "market-state hub did not acknowledge subscription"
@@ -1043,7 +1044,7 @@ def decode_market_state_batch_envelope(
     *,
     expected_environment: str | None = None,
 ) -> MarketStateBatch:
-    payload = _decode_object(raw_message)
+    payload = decode_hub_object(raw_message)
     if payload.get("type") != _BATCH_MESSAGE:
         raise MarketStateHubProtocolError("unexpected market-state message type")
     if payload.get("schema_version") != _HUB_SCHEMA_VERSION:
@@ -1084,14 +1085,13 @@ def _decode_market_state_payload(payload: dict[str, object]) -> MarketState15s:
         raise MarketStateHubProtocolError(str(error)) from error
 
 
-def _decode_object(raw_message: str | bytes | object) -> dict[str, object]:
-    if isinstance(raw_message, bytes):
-        raw_message = raw_message.decode("utf-8")
-    if not isinstance(raw_message, str):
+def decode_hub_object(raw_message: object) -> dict[str, object]:
+    if not isinstance(raw_message, (str, bytes)):
         raise MarketStateHubProtocolError("hub message must be text")
     try:
-        payload = json.loads(raw_message)
-    except json.JSONDecodeError as error:
+        # Field names repeat across symbols. Prices and timestamps vary per row.
+        payload = from_json(raw_message, cache_strings="keys")
+    except ValueError as error:
         raise MarketStateHubProtocolError("hub message is not valid JSON") from error
     if not isinstance(payload, dict):
         raise MarketStateHubProtocolError("hub message must be an object")

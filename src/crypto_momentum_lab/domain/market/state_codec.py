@@ -113,7 +113,8 @@ def _require_datetime(payload: Mapping[str, object], name: str) -> datetime:
         parsed = _parse_timestamp(value)
     except ValueError as cause:
         raise MarketStateCodecError(f"{name} is not a valid timestamp") from cause
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
+    # fromisoformat only creates naive or fixed-offset timestamps.
+    if parsed.tzinfo is None:
         raise MarketStateCodecError(f"{name} must include a timezone")
     return parsed
 

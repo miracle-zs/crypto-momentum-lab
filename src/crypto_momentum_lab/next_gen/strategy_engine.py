@@ -172,7 +172,7 @@ class MomentumStrategyEngine:
         self._latest_market_states[symbol] = market_state
         if (price := market_state.effective_price) is not None:
             self.latest_prices[symbol] = price
-        decision = self.runtime.on_market_state(market_state)
+        decision = self.runtime.on_market_state(market_state, report_no_signal=False)
         now = datetime.now(UTC)
         age = (now - market_state.bucket_end).total_seconds()
         if age < -5 or age > 45:
@@ -286,10 +286,14 @@ class MomentumStrategyEngine:
             filter_context["candidate_filter_results"][raw_candidate.candidate_id] = (
                 result
             )
-            self.state.entry_halted = await repository.async_has_active_halt(
+            admission = await repository.async_get_entry_admission(
                 self.state.environment,
                 self.state.account_label,
+                symbol,
+                market_state.bucket_end,
+                self.account_config.strategy_inputs.entry_positive_gainer_top_count,
             )
+            self.state.entry_halted = admission.halted
             if not self.state.can_submit_entry_order():
                 reason = (
                     "scheduled_risk_window"
@@ -311,11 +315,7 @@ class MomentumStrategyEngine:
                 entry_order_type=self.account_config.strategy_inputs.entry_order_type,
                 limit_ttl_seconds=self.account_config.strategy_inputs.entry_limit_ttl_seconds,
             )
-            eligible = await repository.async_get_entry_symbols(
-                market_state.bucket_end,
-                self.account_config.strategy_inputs.entry_positive_gainer_top_count,
-            )
-            if symbol not in eligible:
+            if not admission.eligible:
                 result["rejection_reason"] = "outside_positive_gainer_top"
                 continue
             side = candidate.side.value.upper()
@@ -344,13 +344,9 @@ class MomentumStrategyEngine:
                 )
                 continue
             result["entry_sizing"] = self.entry_sizer.describe()
-            quantity = self.symbol_rules.round_quantity(
-                symbol, target_notional / price
-            )
+            quantity = self.symbol_rules.round_quantity(symbol, target_notional / price)
             price = self.symbol_rules.round_price(symbol, price)
-            valid, reason = self.symbol_rules.validate_order(
-                symbol, quantity, price
-            )
+            valid, reason = self.symbol_rules.validate_order(symbol, quantity, price)
             if not valid:
                 result["rejection_reason"] = reason
                 log.warning(
@@ -405,7 +401,8 @@ class MomentumStrategyEngine:
                 default=None,
             )
             batch_id = (
-                latest.batch_id if latest is not None
+                latest.batch_id
+                if latest is not None
                 else generate_batch_id(symbol, side, self.state.account_label)
             )
             order = self.state.create_entry_order(
@@ -468,9 +465,7 @@ class MomentumStrategyEngine:
                 )
                 if bucket_start < order.created_at:
                     bucket_start += timedelta(seconds=15)
-                reprice_at = bucket_start + timedelta(
-                    seconds=reprice_after - 15
-                )
+                reprice_at = bucket_start + timedelta(seconds=reprice_after - 15)
                 if market_state.bucket_end < reprice_at:
                     continue
 

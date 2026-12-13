@@ -13,6 +13,8 @@ from crypto_momentum_lab.domain.strategy import (
     StrategySignal,
 )
 
+_EMPTY_DECISION = StrategyDecision(signals=(), candidates=(), rejections=())
+
 
 @dataclass(slots=True)
 class StrategyRuntimeState:
@@ -94,6 +96,7 @@ def evaluate_buffered_state[EventT](
     runtime: StrategyRuntimeState,
     state: MarketState15s,
     *,
+    report_no_signal: bool = True,
     warmup_buckets: int,
     max_buffer_length: int,
     cooldown_buckets: int,
@@ -158,6 +161,8 @@ def evaluate_buffered_state[EventT](
 
     event = find_event(buffer, state)
     if event is None:
+        if not report_no_signal:
+            return _EMPTY_DECISION
         return StrategyDecision(
             signals=(),
             candidates=(),

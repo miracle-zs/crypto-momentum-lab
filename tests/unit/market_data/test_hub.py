@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from crypto_momentum_lab.market_data.hub import (
     MarketStateHubConfig,
     MarketStateHubEpochError,
     MarketStateHubError,
+    MarketStateHubProtocolError,
     MarketStateHubReplayUnavailable,
     WebSocketMarketStateSource,
     decode_market_state_batch_envelope,
@@ -26,6 +28,7 @@ from tests.unit.persistence.postgres.test_runtime_state_repository import (
 def test_market_state_batch_round_trips_decimal_and_timestamps() -> None:
     state = replace(
         fixture_state("BTCUSDT", 0),
+        close_price=Decimal("12345678901234567890.000000000000123400"),
         data_complete=False,
         missing_agg_trade_count=2,
     )
@@ -42,6 +45,35 @@ def test_market_state_batch_round_trips_decimal_and_timestamps() -> None:
     )
 
     assert decoded.states == (state,)
+    binary = decode_market_state_batch_envelope(encoded.encode())
+    assert binary == decoded
+    assert str(binary.states[0].close_price) == str(state.close_price)
+
+
+@pytest.mark.parametrize("message", [b'{"bad":"\xff"}', '{"states":', "[]", "null"])
+def test_hub_rejects_malformed_or_non_object_frames(message: bytes | str) -> None:
+    with pytest.raises(MarketStateHubProtocolError):
+        hub_module.decode_hub_object(message)
+
+
+def test_hub_requires_complete_minute_candle_and_timezone() -> None:
+    state = fixture_state("BTCUSDT", 0)
+    encoded = encode_market_state_batch(
+        (state,), sequence=1, published_at=state.bucket_end
+    )
+    payload = json.loads(encoded)
+    row = payload["states"][0]
+    row["closed_kline_1m_open_price"] = "0.000"
+    with pytest.raises(MarketStateHubProtocolError, match="must be complete"):
+        decode_market_state_batch_envelope(json.dumps(payload))
+    row["closed_kline_1m_close_price"] = "0.001"
+    row["closed_kline_1m_open_time"] = "2026-07-03T07:59:00+08:00"
+    row["closed_kline_1m_close_time"] = "2026-07-03T08:00:00+08:00"
+    restored = decode_market_state_batch_envelope(json.dumps(payload)).states[0]
+    assert restored.closed_kline_1m_close_time == state.bucket_start
+    row["closed_kline_1m_close_time"] = "2026-07-03T08:00:00"
+    with pytest.raises(MarketStateHubProtocolError, match="timezone"):
+        decode_market_state_batch_envelope(json.dumps(payload))
 
 
 def test_market_state_batch_decoder_handles_is_backfill() -> None:

@@ -21,6 +21,40 @@ from crypto_momentum_lab.strategies.order_flow_impulse import (
 pytestmark = pytest.mark.contract
 
 
+def test_omitting_no_signal_preserves_signals_cooldown_and_checkpoints() -> None:
+    detailed = _strategy()
+    live = _strategy()
+    missing = replace(
+        _state(0, Decimal("100")), close_price=None, midpoint=None, mark_price=None
+    )
+    quiet = tuple(_state(i, Decimal("100")) for i in range(1, 10))
+    impulse = tuple(
+        _state(10 + i, Decimal(100 + i), notional=Decimal(300), buy=Decimal(250))
+        for i in range(3)
+    )
+    reasons = set()
+    signals = 0
+    for state in (missing, *quiet, *impulse, _state(13, Decimal("102"))):
+        expected = detailed.on_market_state(state)
+        actual = live.on_market_state(state, report_no_signal=False)
+        reasons.update(r.reason for r in expected.rejections)
+        signals += len(expected.signals)
+        assert actual == replace(
+            expected,
+            rejections=tuple(
+                r for r in expected.rejections if r.reason != RejectionReason.NO_SIGNAL
+            ),
+        )
+        assert live.checkpoint() == detailed.checkpoint()
+    assert signals == 1
+    assert reasons == {
+        RejectionReason.MISSING_REQUIRED_PRICE,
+        RejectionReason.INSUFFICIENT_WARMUP,
+        RejectionReason.NO_SIGNAL,
+        RejectionReason.COOLDOWN_ACTIVE,
+    }
+
+
 def test_orderflow_impulse_emits_long_signal_on_buy_imbalance() -> None:
     strategy = _strategy()
     states = _impulse_states()

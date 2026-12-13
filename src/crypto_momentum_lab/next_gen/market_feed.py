@@ -17,6 +17,10 @@ from crypto_momentum_lab.domain.market.state_codec import (
     MarketStateCodecError,
     market_state_from_payload,
 )
+from crypto_momentum_lab.market_data.hub import (
+    MarketStateHubProtocolError,
+    decode_hub_object,
+)
 from crypto_momentum_lab.next_gen.client import BinanceOrderRejectedError
 
 log = structlog.get_logger("market_feed")
@@ -97,7 +101,9 @@ class MarketDataFeed:
                         }
                     )
                 )
-                ready = json.loads(await asyncio.wait_for(self._ws.recv(), timeout=10))
+                ready = decode_hub_object(
+                    await asyncio.wait_for(self._ws.recv(), timeout=10)
+                )
                 if (
                     ready.get("type") != "market_state_hub_ready"
                     or ready.get("environment") != self.environment
@@ -119,23 +125,11 @@ class MarketDataFeed:
                         break
                     frame_received_at = datetime.now(UTC)
                     try:
-                        text_msg = (
-                            raw_msg.decode("utf-8")
-                            if isinstance(raw_msg, bytes)
-                            else str(raw_msg)
-                        )
-                        payload = json.loads(text_msg)
-                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                        payload = decode_hub_object(raw_msg)
+                    except MarketStateHubProtocolError as error:
                         log.warning(
                             "market_feed_dispatch_error",
                             err=str(error),
-                            payload=str(raw_msg)[:200],
-                        )
-                        continue
-                    if not isinstance(payload, dict):
-                        log.warning(
-                            "market_feed_dispatch_error",
-                            err="Hub message must be an object",
                             payload=str(raw_msg)[:200],
                         )
                         continue

@@ -90,11 +90,14 @@ class OrderFlowImpulseRuntimeStrategy:
 
         return sum(len(buffer) for buffer in self._runtime.buffers.values())
 
-    def on_market_state(self, state: MarketState15s) -> StrategyDecision:
+    def on_market_state(
+        self, state: MarketState15s, *, report_no_signal: bool = True
+    ) -> StrategyDecision:
         requirement = self.required_data()
         return evaluate_buffered_state(
             self._runtime,
             state,
+            report_no_signal=report_no_signal,
             warmup_buckets=requirement.warmup_buckets,
             max_buffer_length=requirement.warmup_buckets + 16,
             cooldown_buckets=self._config.event_config.cooldown_buckets,

@@ -112,8 +112,9 @@ class ExitManager:
             return
 
         # 0. 先确保撤销本批次所有尚未成交的开仓挂单，防止边平仓边被撮合成交
-        for order in list(self._state.orders.values()):
-            if order.batch_id == batch_id and not order.is_terminal:
+        batch_orders = self._state.orders_by_batch.get(batch_id, {})
+        for order in tuple(batch_orders.values()):
+            if not order.is_terminal:
                 is_entry = (order.position_side == "LONG" and order.side == "BUY") or (
                     order.position_side == "SHORT" and order.side == "SELL"
                 )
@@ -520,7 +521,7 @@ class ExitManager:
             self._state.scheduled_flatten_pending = True
         if self._state.scheduled_entry_blocked(now):
             await self._executor.wait_for_submissions()
-            for order in list(self._state.orders.values()):
+            for order in tuple(self._state.unsettled_orders.values()):
                 is_entry = (order.position_side == "LONG" and order.side == "BUY") or (
                     order.position_side == "SHORT" and order.side == "SELL"
                 )
@@ -551,7 +552,7 @@ class ExitManager:
             )
 
     def resume_active_exits(self) -> None:
-        for order in self._state.orders.values():
+        for order in self._state.unsettled_orders.values():
             if order.is_terminal or not order.client_order_id.startswith("fl_"):
                 continue
             if order.batch_id in self._active_exit_tasks:
@@ -564,7 +565,7 @@ class ExitManager:
 
         # Graceful shutdown cancels exchange orders, but not the batch's exit
         # decision. Resume that responsibility with its original deadline.
-        for batch in self._state.batches.values():
+        for batch in self._state.batches.open_positions.values():
             if batch.quantity <= 0 or batch.exit_order_submitted_at is None:
                 continue
             if (
@@ -573,12 +574,12 @@ class ExitManager:
                 in self._state.active_exit_orders
             ):
                 continue
+            batch_orders = self._state.orders_by_batch.get(batch.batch_id, {})
             previous = max(
                 (
                     order
-                    for order in self._state.orders.values()
-                    if order.batch_id == batch.batch_id
-                    and order.client_order_id.startswith(("fl_", "fm_"))
+                    for order in batch_orders.values()
+                    if order.client_order_id.startswith(("fl_", "fm_"))
                 ),
                 key=lambda order: order.created_at,
                 default=None,

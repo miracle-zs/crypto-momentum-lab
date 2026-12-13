@@ -565,6 +565,9 @@ async def test_exit_manager_cancels_unfilled_entry_orders_before_exit(exit_setup
         batch_id=batch_id,
     )
     assert not entry_order.is_terminal
+    other = state.create_entry_order(
+        "ETHUSDT", "LONG", Decimal("1"), Decimal("3000"), "other_batch"
+    )
 
     await exit_mgr.execute_batch_exit(
         batch_id=batch_id,
@@ -576,6 +579,10 @@ async def test_exit_manager_cancels_unfilled_entry_orders_before_exit(exit_setup
     mock_rest.cancel_order.assert_any_await(
         symbol="BTCUSDT",
         client_order_id=entry_order.client_order_id,
+    )
+    assert all(
+        call.kwargs["client_order_id"] != other.client_order_id
+        for call in mock_rest.cancel_order.await_args_list
     )
     mock_rest.query_order.assert_not_awaited()
     await exit_mgr.close()
@@ -897,8 +904,15 @@ async def test_exit_evaluation_cleans_closed_batch_retries_without_scanning_hist
     now = datetime.now(UTC)
     for key in ("a", "b"):
         state.batches[key] = PositionBatch(
-            "live", "a1", key, "BTCUSDT", "LONG",
-            Decimal("0"), Decimal("100"), now, "CLOSED",
+            "live",
+            "a1",
+            key,
+            "BTCUSDT",
+            "LONG",
+            Decimal("0"),
+            Decimal("100"),
+            now,
+            "CLOSED",
         )
         manager._pending_exits[key] = (None, 0, True)
         manager._rejected_exit_until[key] = now

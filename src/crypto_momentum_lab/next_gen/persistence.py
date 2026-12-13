@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from uuid import uuid4
 
 import structlog
@@ -45,12 +45,19 @@ from crypto_momentum_lab.persistence.postgres.models import (
     RiskHaltRow,
     RuntimeMarketState15sRow,
     StrategyRuntimeEventRow,
+    UniverseEntryRow,
+    UniverseSnapshotRow,
 )
 from crypto_momentum_lab.persistence.postgres.runtime_state_repository import (
     market_state_from_row,
 )
 
 log = structlog.get_logger("next_gen_persistence")
+
+
+class EntryAdmission(NamedTuple):
+    halted: bool
+    eligible: bool
 
 
 def _batch_from_row(row: RowMapping) -> PositionBatch:
@@ -176,9 +183,14 @@ class TradingRepositoryProtocol(Protocol):
         self, observed_at: datetime, symbol: str
     ) -> dict[str, Any] | None: ...
 
-    async def async_get_entry_symbols(
-        self, observed_at: datetime, top_count: int
-    ) -> frozenset[str]: ...
+    async def async_get_entry_admission(
+        self,
+        environment: str,
+        account_label: str,
+        symbol: str,
+        observed_at: datetime,
+        top_count: int,
+    ) -> EntryAdmission: ...
 
 
 class InMemoryTradingRepository:
@@ -362,10 +374,18 @@ class InMemoryTradingRepository:
     ) -> dict[str, Any] | None:
         return None
 
-    async def async_get_entry_symbols(
-        self, observed_at: datetime, top_count: int
-    ) -> frozenset[str]:
-        return self.entry_symbols
+    async def async_get_entry_admission(
+        self,
+        environment: str,
+        account_label: str,
+        symbol: str,
+        observed_at: datetime,
+        top_count: int,
+    ) -> EntryAdmission:
+        return EntryAdmission(
+            halted=await self.async_has_active_halt(environment, account_label),
+            eligible=symbol in self.entry_symbols,
+        )
 
     async def async_get_active_orders(
         self, environment: str, account_label: str
@@ -506,8 +526,7 @@ class PostgresTradingRepository:
                 except Exception as e:
                     log.warning("advisory_unlock_error", key=lock_key, err=str(e))
 
-    _UPSERT_ORDER = text(
-        """
+    _UPSERT_ORDER_SQL = """
         INSERT INTO live_orders (
             environment, account_label, client_order_id, exchange_order_id,
             batch_id, symbol, side, position_side, order_type,
@@ -548,12 +567,13 @@ class PostgresTradingRepository:
                 WHEN EXCLUDED.average_price > 0 THEN EXCLUDED.average_price 
                 ELSE live_orders.average_price 
             END,
-            updated_at = EXCLUDED.updated_at;
+            updated_at = EXCLUDED.updated_at
         """
-    )
+    _UPSERT_ORDER = text(_UPSERT_ORDER_SQL)
 
-    async def _save_order(self, conn: Any, order: Order) -> None:
-        params = {
+    @staticmethod
+    def _order_params(order: Order) -> dict[str, object]:
+        return {
             "environment": order.environment,
             "account_label": order.account_label,
             "client_order_id": order.client_order_id,
@@ -573,20 +593,18 @@ class PostgresTradingRepository:
             "updated_at": order.updated_at,
             "entry_reprice_attempted_at": order.entry_reprice_attempted_at,
         }
-        await conn.execute(self._UPSERT_ORDER, params)
 
-    _UPSERT_BATCH = text(
-        """
+    _UPSERT_BATCH_SQL = """
         INSERT INTO live_position_batches (
             environment, account_label, batch_id, symbol,
             position_side, quantity, entry_price, entry_bar_time,
             exit_order_submitted_at, status, realized_pnl,
             exiting_quantity, updated_at
         ) VALUES (
-            :environment, :account_label, :batch_id, :symbol,
-            :position_side, :quantity, :entry_price, :entry_bar_time,
-            :exit_order_submitted_at, :status, :realized_pnl,
-            :exiting_quantity, :updated_at
+            :batch_environment, :batch_account_label, :batch_id_value, :batch_symbol,
+            :batch_position_side, :batch_quantity, :entry_price, :entry_bar_time,
+            :exit_order_submitted_at, :batch_status, :realized_pnl,
+            :exiting_quantity, :batch_updated_at
         )
         ON CONFLICT (environment, account_label, batch_id)
         DO UPDATE SET
@@ -601,37 +619,40 @@ class PostgresTradingRepository:
             realized_pnl = EXCLUDED.realized_pnl,
             exiting_quantity = EXCLUDED.exiting_quantity,
             updated_at = EXCLUDED.updated_at
-        WHERE EXCLUDED.updated_at >= live_position_batches.updated_at;
+        WHERE EXCLUDED.updated_at >= live_position_batches.updated_at
         """
+    _UPSERT_BATCH = text(_UPSERT_BATCH_SQL)
+    _UPSERT_ORDER_AND_BATCH = text(
+        f"WITH saved_order AS ({_UPSERT_ORDER_SQL}) {_UPSERT_BATCH_SQL}"
     )
 
-    async def _save_batch(self, conn: Any, batch: PositionBatch) -> None:
-        params = {
-            "environment": batch.environment,
-            "account_label": batch.account_label,
-            "batch_id": batch.batch_id,
-            "symbol": batch.symbol,
-            "position_side": batch.position_side,
-            "quantity": batch.quantity,
+    @staticmethod
+    def _batch_params(batch: PositionBatch) -> dict[str, object]:
+        return {
+            "batch_environment": batch.environment,
+            "batch_account_label": batch.account_label,
+            "batch_id_value": batch.batch_id,
+            "batch_symbol": batch.symbol,
+            "batch_position_side": batch.position_side,
+            "batch_quantity": batch.quantity,
             "entry_price": batch.entry_price,
             "entry_bar_time": batch.entry_bar_time,
             "exit_order_submitted_at": batch.exit_order_submitted_at,
-            "status": batch.status,
+            "batch_status": batch.status,
             "realized_pnl": batch.realized_pnl,
             "exiting_quantity": batch.exiting_quantity,
-            "updated_at": batch.updated_at,
+            "batch_updated_at": batch.updated_at,
         }
-        await conn.execute(self._UPSERT_BATCH, params)
 
     async def async_save_order(self, order: Order) -> None:
         """初始发单落库 (INSERT ... ON CONFLICT DO UPDATE)"""
         async with self._engine.begin() as conn:
-            await self._save_order(conn, order)
+            await conn.execute(self._UPSERT_ORDER, self._order_params(order))
 
     async def async_save_batch(self, batch: PositionBatch) -> None:
         """批次更新落库 (INSERT ... ON CONFLICT DO UPDATE)"""
         async with self._engine.begin() as conn:
-            await self._save_batch(conn, batch)
+            await conn.execute(self._UPSERT_BATCH, self._batch_params(batch))
 
     async def async_save_fill(self, fill: AccountFillEvent) -> None:
         statement = pg_insert(AccountFillEventRow).values(**asdict(fill))
@@ -644,11 +665,15 @@ class PostgresTradingRepository:
     async def async_save_order_and_batch(
         self, order: Order, batch: PositionBatch | None
     ) -> None:
-        """原子单事务双表直写"""
+        """Persist both snapshots atomically with one database round trip."""
+        if batch is None:
+            await self.async_save_order(order)
+            return
         async with self._engine.begin() as conn:
-            await self._save_order(conn, order)
-            if batch is not None:
-                await self._save_batch(conn, batch)
+            await conn.execute(
+                self._UPSERT_ORDER_AND_BATCH,
+                self._order_params(order) | self._batch_params(batch),
+            )
 
     async def async_get_batch(
         self, environment: str, account_label: str, batch_id: str
@@ -806,21 +831,24 @@ class PostgresTradingRepository:
             payload["symbol"],
         )
 
+    _ACTIVE_HALT = (
+        select(RiskHaltRow.halt_id)
+        .where(
+            RiskHaltRow.environment == bindparam("environment"),
+            RiskHaltRow.account_label == bindparam("account_label"),
+            RiskHaltRow.active.is_(True),
+        )
+        .exists()
+    )
+    _HALT_STATUS = select(_ACTIVE_HALT)
+
     async def async_has_active_halt(self, environment: str, account_label: str) -> bool:
-        async with async_sessionmaker(self._engine)() as session:
-            return bool(
-                await session.scalar(
-                    select(
-                        select(RiskHaltRow.halt_id)
-                        .where(
-                            RiskHaltRow.environment == environment,
-                            RiskHaltRow.account_label == account_label,
-                            RiskHaltRow.active.is_(True),
-                        )
-                        .exists()
-                    )
-                )
+        async with self._engine.connect() as conn:
+            result = await conn.execute(
+                self._HALT_STATUS,
+                {"environment": environment, "account_label": account_label},
             )
+            return bool(result.scalar_one())
 
     async def async_get_risk_config(
         self, environment: str, account_label: str
@@ -909,18 +937,48 @@ class PostgresTradingRepository:
                 "snapshot_at": row["snapshot_at"].isoformat(),
             }
 
-    async def async_get_entry_symbols(
-        self, observed_at: datetime, top_count: int
-    ) -> frozenset[str]:
+    _ENTRY_ADMISSION = select(
+        _ACTIVE_HALT.label("halted"),
+        select(UniverseEntryRow.symbol)
+        .where(
+            UniverseEntryRow.snapshot_id
+            == (
+                select(UniverseSnapshotRow.snapshot_id)
+                .where(
+                    UniverseSnapshotRow.activated.is_(True),
+                    UniverseSnapshotRow.observed_at <= bindparam("observed_at"),
+                )
+                .order_by(UniverseSnapshotRow.observed_at.desc())
+                .limit(1)
+                .scalar_subquery()
+            ),
+            UniverseEntryRow.symbol == bindparam("symbol"),
+            UniverseEntryRow.gainer_rank <= bindparam("top_count"),
+            UniverseEntryRow.utc_day_return > 0,
+        )
+        .exists()
+        .label("eligible"),
+    )
+
+    async def async_get_entry_admission(
+        self,
+        environment: str,
+        account_label: str,
+        symbol: str,
+        observed_at: datetime,
+        top_count: int,
+    ) -> EntryAdmission:
+        """Read the live halt and one symbol's eligibility in the same snapshot."""
         async with self._engine.connect() as conn:
-            rows = await conn.execute(
-                text("""
-                SELECT symbol FROM universe_entries WHERE snapshot_id = (
-                    SELECT snapshot_id FROM universe_snapshots
-                    WHERE activated = TRUE AND observed_at <= :observed_at
-                    ORDER BY observed_at DESC LIMIT 1
-                ) AND gainer_rank <= :top_count AND utc_day_return > 0
-            """),
-                {"observed_at": observed_at, "top_count": top_count},
+            result = await conn.execute(
+                self._ENTRY_ADMISSION,
+                {
+                    "environment": environment,
+                    "account_label": account_label,
+                    "symbol": symbol,
+                    "observed_at": observed_at,
+                    "top_count": top_count,
+                },
             )
-            return frozenset(rows.scalars())
+            row = result.one()
+            return EntryAdmission(halted=row.halted, eligible=row.eligible)

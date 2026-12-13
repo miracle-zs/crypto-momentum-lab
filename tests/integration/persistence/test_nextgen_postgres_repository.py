@@ -8,10 +8,14 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from crypto_momentum_lab.next_gen.models import Order, OrderStatus, PositionBatch
-from crypto_momentum_lab.next_gen.persistence import PostgresTradingRepository
+from crypto_momentum_lab.next_gen.persistence import (
+    EntryAdmission,
+    PostgresTradingRepository,
+)
 from crypto_momentum_lab.next_gen.sizing import EntrySizingSnapshot
 from crypto_momentum_lab.persistence.postgres.runtime_state_partitions import (
     ensure_runtime_state_partitions,
@@ -26,6 +30,79 @@ from crypto_momentum_lab.persistence.postgres.strategy_runtime_event_partitions 
 
 ENVIRONMENT = "test-nextgen-postgres"
 ACCOUNT_LABEL = "a1"
+
+
+@pytest.mark.integration
+async def test_entry_admission_uses_current_halt_and_latest_active_snapshot(
+    async_database_url: str,
+) -> None:
+    engine = create_async_database_engine(async_database_url)
+    repo = PostgresTradingRepository(engine)
+    observed = datetime.now(UTC)
+    snapshot, inactive, future = uuid4(), uuid4(), uuid4()
+    halt_id = str(uuid4())
+    symbol = f"TEST{snapshot.hex[:10]}"
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("""
+                    INSERT INTO universe_snapshots
+                        (snapshot_id, observed_at, utc_day, config_hash, activated)
+                    VALUES (:id, :at, :day, 'test', :active)
+                """),
+                [
+                    dict(id=key, at=at, day=at.date(), active=active)
+                    for key, at, active in (
+                        (snapshot, observed, True),
+                        (inactive, observed + timedelta(seconds=1), False),
+                        (future, observed + timedelta(seconds=3), True),
+                    )
+                ],
+            )
+            await conn.execute(
+                text("""
+                    INSERT INTO universe_entries
+                        (snapshot_id, symbol, gainer_rank, utc_day_return, is_target)
+                    VALUES (:id, :symbol, 30, 0.01, true),
+                           (:id, :flat, 1, 0, true)
+                """),
+                {"id": snapshot, "symbol": symbol, "flat": symbol + "FLAT"},
+            )
+        at = observed + timedelta(seconds=2)
+        admission = repo.async_get_entry_admission
+        account = (ENVIRONMENT, ACCOUNT_LABEL)
+        assert await admission(*account, symbol, observed, 30) == EntryAdmission(
+            False, True
+        )
+        assert not (await admission(*account, symbol, at, 29)).eligible
+        assert not (await admission(*account, symbol + "FLAT", at, 30)).eligible
+        assert not (
+            await admission(*account, symbol, at + timedelta(seconds=1), 30)
+        ).eligible
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("""
+                    INSERT INTO risk_halts
+                        (halt_id, environment, account_label, reason,
+                         active, created_at, details)
+                    VALUES (:id, :env, :account, 'test', true, now(), '{}')
+                """),
+                {"id": halt_id, "env": ENVIRONMENT, "account": ACCOUNT_LABEL},
+            )
+        assert await repo.async_has_active_halt(*account)
+        assert await admission(*account, symbol, at, 30) == EntryAdmission(True, True)
+        assert not (await admission(ENVIRONMENT, "other", symbol, at, 30)).halted
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM risk_halts WHERE halt_id=:id"), {"id": halt_id}
+            )
+            await conn.execute(
+                text("DELETE FROM universe_snapshots WHERE snapshot_id=:id"),
+                [{"id": key} for key in (snapshot, inactive, future)],
+            )
+        await engine.dispose()
 
 
 @pytest.mark.integration
@@ -204,9 +281,7 @@ async def test_postgres_save_and_retrieve_order(
 
     await postgres_repo.async_save_order(order)
 
-    (loaded,) = await postgres_repo.async_get_recent_orders(
-        ENVIRONMENT, ACCOUNT_LABEL
-    )
+    (loaded,) = await postgres_repo.async_get_recent_orders(ENVIRONMENT, ACCOUNT_LABEL)
     assert loaded is not None
     assert loaded.client_order_id == "cml_ord_001"
     assert loaded.symbol == "BTCUSDT"
@@ -226,9 +301,7 @@ async def test_postgres_save_and_retrieve_order(
     order.updated_at = datetime.now(UTC)
     await postgres_repo.async_save_order(order)
 
-    (updated,) = await postgres_repo.async_get_recent_orders(
-        ENVIRONMENT, ACCOUNT_LABEL
-    )
+    (updated,) = await postgres_repo.async_get_recent_orders(ENVIRONMENT, ACCOUNT_LABEL)
     assert updated is not None
     assert updated.status == OrderStatus.FILLED
     assert updated.filled_qty == Decimal("0.5")
@@ -273,6 +346,8 @@ async def test_postgres_save_and_retrieve_batch(
 async def test_postgres_atomic_save_order_and_batch(
     postgres_repo: PostgresTradingRepository,
 ) -> None:
+    from dataclasses import replace
+
     bar_time = datetime(2026, 10, 18, 12, 15, tzinfo=UTC)
     batch = PositionBatch(
         environment=ENVIRONMENT,
@@ -301,6 +376,12 @@ async def test_postgres_atomic_save_order_and_batch(
         avg_price=Decimal("150.0"),
     )
 
+    # A rejected batch must not leave a committed order behind.
+    with pytest.raises(IntegrityError):
+        await postgres_repo.async_save_order_and_batch(
+            order, replace(batch, quantity=Decimal("-1"))
+        )
+    assert not await postgres_repo.async_get_recent_orders(ENVIRONMENT, ACCOUNT_LABEL)
     await postgres_repo.async_save_order_and_batch(order, batch)
 
     (loaded_order,) = await postgres_repo.async_get_recent_orders(
@@ -317,6 +398,22 @@ async def test_postgres_atomic_save_order_and_batch(
     assert loaded_batch is not None
     assert loaded_batch.batch_id == "b_003"
     assert loaded_batch.quantity == Decimal("20.0")
+    assert loaded_batch.status == "ACTIVE"
+    assert loaded_batch.updated_at == batch.updated_at
+    assert loaded_order.updated_at == order.updated_at
+
+    stale = replace(
+        batch, quantity=Decimal("1"), updated_at=batch.updated_at - timedelta(seconds=1)
+    )
+    await postgres_repo.async_save_order_and_batch(
+        replace(order, exchange_order_id=123), stale
+    )
+    (updated,) = await postgres_repo.async_get_recent_orders(ENVIRONMENT, ACCOUNT_LABEL)
+    assert updated.exchange_order_id == 123
+    assert (
+        await postgres_repo.async_get_batch(ENVIRONMENT, ACCOUNT_LABEL, "b_003")
+        == loaded_batch
+    )
 
 
 @pytest.mark.integration
