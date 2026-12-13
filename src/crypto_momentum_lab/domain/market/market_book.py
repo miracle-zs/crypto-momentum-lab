@@ -23,6 +23,7 @@ from crypto_momentum_lab.domain.market.revision_models import (
     MarketEnvelope,
     MarketRevisionRef,
     MarketVisibilityMode,
+    require_utc,
 )
 
 
@@ -419,6 +420,8 @@ class DatasetCatalog:
         """Build a manifest with interval proof, optionally persisting it."""
         if interval != "15s":
             raise NotImplementedError(f"Interval {interval} not supported yet")
+        start_time = require_utc(start_time, "start_time")
+        end_time = require_utc(end_time, "end_time")
         step = timedelta(seconds=15)
 
         refs: list[MarketRevisionRef] = []

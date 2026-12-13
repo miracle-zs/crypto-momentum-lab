@@ -19,6 +19,7 @@ from crypto_momentum_lab.domain.market.revision_models import (
     MarketEnvelope,
     MarketRevisionRef,
     MarketVisibilityMode,
+    require_utc,
 )
 from crypto_momentum_lab.domain.market.state_codec import (
     market_state_from_payload,
@@ -398,8 +399,14 @@ class PostgresMarketBookRepository:
             hasher.update(manifest_row.scope.encode())
             hasher.update(",".join(sorted(symbols_list)).encode())
             hasher.update(manifest_row.interval.encode())
-            hasher.update(manifest_row.start_time.isoformat().encode())
-            hasher.update(manifest_row.end_time.isoformat().encode())
+            # PostgreSQL renders timestamptz in the session's time zone.
+            start_time = manifest_row.start_time
+            end_time = manifest_row.end_time
+            if not is_sqlite:
+                start_time = require_utc(start_time, "start_time")
+                end_time = require_utc(end_time, "end_time")
+            hasher.update(start_time.isoformat().encode())
+            hasher.update(end_time.isoformat().encode())
             vis_mode = manifest_row.visibility_mode
             hasher.update(vis_mode.encode())
             hasher.update(manifest_row.feature_algorithm_version.encode())
@@ -453,8 +460,8 @@ class PostgresMarketBookRepository:
                 "scope": manifest_row.scope,
                 "symbols_count": len(symbols_list),
                 "interval": manifest_row.interval,
-                "start_time": manifest_row.start_time.isoformat(),
-                "end_time": manifest_row.end_time.isoformat(),
+                "start_time": start_time.isoformat(),
+                "end_time": end_time.isoformat(),
                 "visibility_mode": vis_mode,
                 "manifest_hash": manifest_row.manifest_hash,
                 "coverage_ratio": str(manifest_row.coverage_ratio),

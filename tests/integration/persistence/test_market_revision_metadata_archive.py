@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -223,6 +223,8 @@ def test_dataset_manifest_hash_and_replay_survive_metadata_transfer(
         visibility_mode=MarketVisibilityMode.CANONICAL,
     )
     repo.save_manifest(manifest)
+    with metadata_sessions.begin() as session:
+        session.execute(text("SET LOCAL TIME ZONE 'Asia/Shanghai'"))
     assert repo.verify_manifest("before")["verified"]
     with metadata_sessions.begin() as session:
         assert archive_batch(
@@ -235,12 +237,13 @@ def test_dataset_manifest_hash_and_replay_survive_metadata_transfer(
     assert repo.load_manifest("before") == manifest
     assert repo.verify_manifest("before")["verified"]
     assert catalog.open_dataset("before") == (envelope,)
+    local_start = start.astimezone(timezone(timedelta(hours=8)))
     after = catalog.build_dataset(
         manifest_id="after",
         scope=envelope.ref.scope,
         symbols=("BTCUSDT",),
-        start_time=start,
-        end_time=start + timedelta(seconds=15),
+        start_time=local_start,
+        end_time=local_start + timedelta(seconds=15),
         visibility_mode=MarketVisibilityMode.CANONICAL,
     )
     assert after.manifest_hash == manifest.manifest_hash

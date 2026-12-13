@@ -18,7 +18,7 @@ from enum import StrEnum
 from crypto_momentum_lab.domain.market.models import JsonValue, MarketState15s
 
 
-def _require_aware(dt: datetime, name: str) -> datetime:
+def require_utc(dt: datetime, name: str) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware (UTC)")
     return dt.astimezone(UTC)
@@ -55,17 +55,17 @@ class MarketRevisionRef:
         if not self.interval.strip():
             raise ValueError("interval must not be empty")
         object.__setattr__(
-            self, "bucket_start", _require_aware(self.bucket_start, "bucket_start")
+            self, "bucket_start", require_utc(self.bucket_start, "bucket_start")
         )
         object.__setattr__(
-            self, "bucket_end", _require_aware(self.bucket_end, "bucket_end")
+            self, "bucket_end", require_utc(self.bucket_end, "bucket_end")
         )
         object.__setattr__(
-            self, "published_at", _require_aware(self.published_at, "published_at")
+            self, "published_at", require_utc(self.published_at, "published_at")
         )
         if self.observed_at is not None:
             object.__setattr__(
-                self, "observed_at", _require_aware(self.observed_at, "observed_at")
+                self, "observed_at", require_utc(self.observed_at, "observed_at")
             )
         if self.bucket_end <= self.bucket_start:
             raise ValueError("bucket_end must be strictly greater than bucket_start")
@@ -131,11 +131,11 @@ class DatasetManifest:
         if not self.symbols:
             raise ValueError("symbols must not be empty")
         object.__setattr__(
-            self, "start_time", _require_aware(self.start_time, "start_time")
+            self, "start_time", require_utc(self.start_time, "start_time")
         )
-        object.__setattr__(self, "end_time", _require_aware(self.end_time, "end_time"))
+        object.__setattr__(self, "end_time", require_utc(self.end_time, "end_time"))
         object.__setattr__(
-            self, "created_at", _require_aware(self.created_at, "created_at")
+            self, "created_at", require_utc(self.created_at, "created_at")
         )
         if self.end_time <= self.start_time:
             raise ValueError("end_time must be greater than start_time")
