@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <title>CML · 运行控制 · 总览 · Flight Deck</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23101922'/%3E%3Ctext x='16' y='21' font-family='monospace' font-weight='bold' font-size='14' text-anchor='middle' fill='%2371d6d0'%3ECML%3C/text%3E%3C/svg%3E">
-  <link rel="stylesheet" href="static/assets/dashboard-dea2bd84e6dd5412.css">
+  <link rel="stylesheet" href="static/assets/dashboard-2d8b3f76a9ccb221.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content">跳到当前工作视图</a>
@@ -37,15 +37,43 @@
       <nav class="nav" aria-label="控制台分区">
         <div class="nav-workspace" data-workspace-nav="ops">
           <span class="nav-group-label">RUN CONTROL</span>
-          <a href="#overview" data-nav="overview" data-label="总览"><kbd class="nav-key">1</kbd><span>总览</span><em class="nav-dot status-UNKNOWN" data-nav-dot="overview" aria-hidden="true"></em></a>
-          <a href="#risk" data-nav="risk" data-label="执行"><kbd class="nav-key">2</kbd><span>执行风控</span><em class="nav-dot status-UNKNOWN" data-nav-dot="risk" aria-hidden="true"></em></a>
-          <a href="#account" data-nav="account" data-label="账户"><kbd class="nav-key">3</kbd><span>实盘账户</span><em class="nav-dot status-UNKNOWN" data-nav-dot="account" aria-hidden="true"></em></a>
-          <a href="#performance" data-nav="performance" data-label="性能"><kbd class="nav-key">4</kbd><span>系统性能</span><em class="nav-dot status-UNKNOWN" data-nav-dot="performance" aria-hidden="true"></em></a>
+          <a href="#overview" data-nav="overview" data-label="总览">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span>总览</span>
+            <kbd class="nav-key">1</kbd>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="overview" aria-hidden="true"></em>
+          </a>
+          <a href="#risk" data-nav="risk" data-label="执行">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>执行风控</span>
+            <kbd class="nav-key">2</kbd>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="risk" aria-hidden="true"></em>
+          </a>
+          <a href="#account" data-nav="account" data-label="账户">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>
+            <span>实盘账户</span>
+            <kbd class="nav-key">3</kbd>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="account" aria-hidden="true"></em>
+          </a>
+          <a href="#performance" data-nav="performance" data-label="性能">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <span>系统性能</span>
+            <kbd class="nav-key">4</kbd>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="performance" aria-hidden="true"></em>
+          </a>
         </div>
         <div class="nav-workspace" data-workspace-nav="data" hidden>
           <span class="nav-group-label">MARKET &amp; DATA</span>
-          <a href="#universe" data-nav="universe" data-label="市场"><span>市场行情</span><em class="nav-dot status-UNKNOWN" data-nav-dot="universe" aria-hidden="true"></em></a>
-          <a href="#collector" data-nav="collector" data-label="数据采集"><span>数据采集</span><em class="nav-dot status-UNKNOWN" data-nav-dot="collector" aria-hidden="true"></em></a>
+          <a href="#universe" data-nav="universe" data-label="市场">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
+            <span>市场行情</span>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="universe" aria-hidden="true"></em>
+          </a>
+          <a href="#collector" data-nav="collector" data-label="数据采集">
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span>数据采集</span>
+            <em class="nav-dot status-UNKNOWN" data-nav-dot="collector" aria-hidden="true"></em>
+          </a>
         </div>
       </nav>
 
@@ -75,10 +103,11 @@
           <div id="global-mode" class="mode-badge runtime-line status-UNKNOWN" role="region" aria-label="执行模式">
             <small>运行模式</small><strong data-mode-value>UNKNOWN</strong><span data-mode-detail>等待数据</span>
           </div>
-          <button type="button" id="manual-refresh-btn" class="poll-state poll-refresh-btn" title="点击立即强制刷新 (当前 15s 自动轮询)" aria-label="立即强制刷新">
+          <button type="button" id="manual-refresh-btn" class="poll-state poll-refresh-btn" title="点击立即强制刷新 (快捷键 R，当前 15s 自动轮询)" aria-label="立即强制刷新">
             <span class="pulse" aria-hidden="true"></span>
             <strong id="last-cycle">UNKNOWN</strong>
-            <svg class="refresh-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true" focusable="false"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+            <svg class="refresh-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" focusable="false"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+            <kbd class="shortcut-hint" aria-hidden="true">R</kbd>
           </button>
           <div class="clock"><small>UTC+8</small><strong id="utc-clock">--:--:--</strong></div>
         </div>
@@ -165,13 +194,13 @@
       <footer class="page-foot">
         <span>CML // OPERATOR CONSOLE</span>
         <button type="button" id="palette-toggle-btn" class="palette-toggle-btn" title="切换涨跌配色（国际绿涨红跌 / 国内红涨绿跌）">
-          <i class="dot" style="background:var(--up);width:6px;height:6px;border-radius:50%;display:inline-block" aria-hidden="true"></i><span id="palette-label">国际配色 (绿涨红跌)</span>
+          <span class="palette-swatches" aria-hidden="true"><i class="palette-swatch is-up"></i><i class="palette-swatch is-down"></i></span><span id="palette-label">国际配色 (绿涨红跌)</span>
         </button>
         <span>LOCALHOST / NO CREDENTIAL FIELDS</span>
       </footer>
     </div>
   </div>
   <script src="static/assets/echarts-dae720e256d2461b.js" defer></script>
-  <script type="module" src="static/assets/dashboard-7b42384bfd97a5a8.js"></script>
+  <script type="module" src="static/assets/dashboard-da1e7a303473b428.js"></script>
 </body>
 </html>

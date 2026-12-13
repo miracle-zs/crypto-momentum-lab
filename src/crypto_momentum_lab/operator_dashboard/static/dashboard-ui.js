@@ -98,8 +98,8 @@ export const emptyBox = (text = "暂无数据", hint = "") =>
 export const blockTitle = (title, eyebrow, aside = "") =>
   `<div class="block-title"><div><b>${esc(title)}</b><small>${esc(eyebrow)}</small></div>${aside ? `<span>${aside}</span>` : ""}</div>`;
 
-export const searchBox = (placeholder = "快速过滤...", filterTarget = "") =>
-  `<div class="search-box"><input type="search" class="search-input" data-filter-table="${esc(filterTarget)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"><button type="button" class="search-clear" aria-label="清空搜索" hidden>×</button></div>`;
+export const searchBox = (placeholder = "如 BTCUSDT", filterTarget = "") =>
+  `<div class="search-box"><input type="search" class="search-input" data-filter-table="${esc(filterTarget)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"><kbd class="shortcut-hint search-shortcut" aria-hidden="true">/</kbd><button type="button" class="search-clear" aria-label="清空搜索" hidden>×</button></div>`;
 
 export const disclosure = (
   title,
@@ -110,7 +110,7 @@ export const disclosure = (
 ) => {
   const state = stateKey ? ` data-state-key="${esc(stateKey)}"` : "";
   return `<details class="block secondary disclosure"${state}${open ? " open" : ""}>
-    <summary>${blockTitle(title, eyebrow, aside)}<span class="disclosure-hint">查看详情</span></summary>
+    <summary>${blockTitle(title, eyebrow, aside)}<span class="disclosure-hint" aria-hidden="true"></span></summary>
     <div class="disclosure-body">${content}</div>
   </details>`;
 };

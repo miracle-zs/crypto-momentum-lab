@@ -42,7 +42,7 @@ export function renderUniverse(data) {
       <option value="all">全部状态</option>
       ${Object.entries(labels).map(([status, label]) => `<option value="${status}">${label}</option>`).join("")}
     </select></label>
-    ${searchBox("搜索币种", "[data-market-table]")}
+    <label class="market-search-label"><span>币种</span>${searchBox("如 BTCUSDT", "[data-market-table]")}</label>
   </div>`;
   const body = `<div class="detail-meta"><span>快照时间 <b class="num">${esc(dayTime(data.observed_at))} ${DISPLAY_TIME_ZONE_LABEL}</b></span><span>${esc(relToNow(data.observed_at))}</span></div>
     <div class="market-board" data-market-table>

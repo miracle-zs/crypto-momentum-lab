@@ -18,6 +18,7 @@ export function wireTableFilters(root) {
     const update = () => {
       const query = input.value.trim().toLowerCase();
       const status = statusFilter?.value || "all";
+      box.dataset.hasValue = query ? "true" : "false";
       if (clearBtn) clearBtn.hidden = !query;
       const targetSelector = input.dataset.filterTable;
       const container = targetSelector
@@ -79,6 +80,27 @@ export function wireTableFilters(root) {
   });
 }
 
+let copyToastTimer = null;
+
+function showCopyToast(message) {
+  if (typeof document === "undefined" || !document.body) return;
+  let toast = document.getElementById("copy-toast");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.id = "copy-toast";
+    toast.className = "copy-toast";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    document.body.appendChild(toast);
+  }
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(copyToastTimer);
+  copyToastTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, 1500);
+}
+
 export function wireClickToCopy(root) {
   if (!root) return;
   const elements = root.querySelectorAll("td.cut, td.sym, code.notranslate, [data-copy-target]");
@@ -96,6 +118,7 @@ export function wireClickToCopy(root) {
         const originalTitle = el.title;
         el.title = "已复制 ✓";
         el.classList.add("copied-pulse");
+        showCopyToast(`已复制 ${textToCopy}`);
         setTimeout(() => {
           el.title = originalTitle;
           el.classList.remove("copied-pulse");

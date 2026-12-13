@@ -71,6 +71,11 @@
       border-color: var(--brand);
       background: var(--surface-3);
       transform: translateY(-1px);
+
+      & .overview-account-cta {
+        color: var(--brand);
+        transform: translateX(2px);
+      }
     }
 
     & strong {
@@ -83,7 +88,7 @@
     & small {
       overflow: hidden;
       color: var(--muted);
-      font-size: 10px;
+      font-size: 11px;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
@@ -95,8 +100,26 @@
     justify-content: space-between;
     gap: 8px;
     color: var(--faint);
-    font: 9px var(--mono);
+    font: 10.5px var(--mono);
     letter-spacing: .12em;
+  }
+
+  .overview-account-status-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-block-start: 2px;
+    padding-block-start: 6px;
+    border-block-start: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  }
+
+  .overview-account-cta {
+    flex: none;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    transition: color .15s ease, transform .15s ease;
   }
 
   @container card (max-width: 900px) {

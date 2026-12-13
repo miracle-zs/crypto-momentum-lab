@@ -90,21 +90,52 @@
   .palette-toggle-btn {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
+    min-height: 28px;
     background: transparent;
     border: 1px solid var(--line);
     border-radius: 6px;
-    padding-block: 3px;
-    padding-inline: 8px;
+    padding-block: 4px;
+    padding-inline: 10px;
     color: var(--muted);
-    font: 10px var(--mono);
+    font: 11px var(--mono);
     cursor: pointer;
-    transition: all .15s ease;
+    transition: border-color .15s ease, background .15s ease, color .15s ease;
 
     &:hover {
       background: var(--surface-2);
       color: var(--text);
       border-color: var(--brand);
     }
+  }
+
+  .palette-swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .palette-swatch {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+
+    &.is-up { background: var(--up); }
+    &.is-down { background: var(--down); }
+  }
+
+  .shortcut-hint {
+    display: inline-grid;
+    place-items: center;
+    min-width: 18px;
+    height: 18px;
+    padding-inline: 4px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--surface-3);
+    color: var(--faint);
+    font: 700 10px/1 var(--mono);
+    box-shadow: 0 1px 0 var(--line-strong);
   }
 }

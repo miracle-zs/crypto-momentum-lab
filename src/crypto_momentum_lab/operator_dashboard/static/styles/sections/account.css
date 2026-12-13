@@ -12,7 +12,7 @@
     margin-block-start: 4px;
     border: 1px solid var(--line);
     background: linear-gradient(145deg, rgba(24, 31, 38, 0.96), rgba(16, 21, 27, 0.96));
-    border-radius: 16px;
+    border-radius: 12px;
     padding: 0;
     overflow: hidden;
   }
@@ -65,7 +65,7 @@
     gap: 8px;
     padding: 12px;
     border: 1px solid var(--line);
-    border-radius: 14px;
+    border-radius: 11px;
     color: var(--text);
     font: inherit;
     background: rgba(20, 26, 32, 0.9);
@@ -114,19 +114,19 @@
 
   .section-kicker {
     color: var(--faint);
-    font-size: 10px;
-    letter-spacing: 0.13em;
+    font-size: 10.5px;
+    letter-spacing: 0.12em;
     text-transform: uppercase;
   }
 
   .live-account-card-status {
     flex: 0 0 auto;
     padding-block: 4px;
-    padding-inline: 7px;
+    padding-inline: 8px;
     border: 1px solid currentColor;
     border-radius: 999px;
-    font-size: 10px;
-    letter-spacing: 0.08em;
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
   }
 
   .live-account-card-state {
@@ -162,7 +162,7 @@
   .live-account-metrics-block {
     padding: 22px;
     border: 1px solid var(--line);
-    border-radius: 16px;
+    border-radius: 12px;
     background: linear-gradient(145deg, rgba(24, 31, 38, 0.96), rgba(16, 21, 27, 0.96));
   }
 
@@ -176,10 +176,10 @@
   }
 
   .live-metrics-note {
-    max-width: 900px;
+    max-width: 65ch;
     margin-block-end: 10px;
     color: var(--muted);
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.55;
   }
 
@@ -195,7 +195,7 @@
     min-width: 0;
     padding: 15px;
     border: 1px solid var(--line);
-    border-radius: 13px;
+    border-radius: 10px;
     background: rgba(14, 19, 24, 0.86);
   }
 
@@ -293,14 +293,15 @@
   }
 
   .equity-coverage-note {
+    max-width: 65ch;
     margin-block: -2px 9px;
     padding-block: 7px;
-    padding-inline: 9px;
+    padding-inline: 10px;
     border: 1px solid color-mix(in srgb, var(--warn) 25%, var(--line));
     border-radius: 8px;
     background: color-mix(in srgb, var(--warn) 7%, transparent);
     color: var(--faint);
-    font-size: 9.5px;
+    font-size: 11px;
 
     & b { color: var(--muted); font-weight: 500; }
   }
@@ -325,10 +326,10 @@
       background: var(--surface-2);
     }
 
-    & span { color: var(--faint); font-size: 10px; }
+    & span { color: var(--faint); font-size: 11px; }
     & b {
       color: var(--muted);
-      font: 500 10.5px var(--mono);
+      font: 500 11px var(--mono);
       text-align: end;
 
       &.status-READY { color: var(--success); }
@@ -337,9 +338,10 @@
     }
   }
 
-  .account-strategy { color: var(--brand); font: 10px var(--mono); }
+  .account-strategy { color: var(--brand); font: 10.5px var(--mono); }
 
   .account-facts-note {
+    max-width: 65ch;
     margin-block-start: 9px;
     margin-inline: 2px;
     padding-block: 9px;
@@ -348,7 +350,7 @@
     border-radius: 8px;
     background: color-mix(in srgb, var(--brand) 7%, transparent);
     color: var(--muted);
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.65;
 
     & b { color: var(--text); font-weight: 600; }

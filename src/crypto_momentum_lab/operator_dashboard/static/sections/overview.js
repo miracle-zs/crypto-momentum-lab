@@ -30,7 +30,7 @@ export function renderOverview(data) {
     <span class="overview-account-status-top"><span>LIVE ${String(index + 1).padStart(2, "0")}</span>${pill(account.status)}</span>
     <strong>${esc(account.account_label)}</strong>
     <small>${esc(account.strategy_name || "未关联策略")} · ${esc(account.strategy_state || account.readiness || "状态未知")}</small>
-    <small>同步 ${esc(relToNow(account.observed_at))}</small>
+    <span class="overview-account-status-foot"><small>同步 ${esc(relToNow(account.observed_at))}</small><span class="overview-account-cta" aria-hidden="true">查看详情 →</span></span>
   </a>`).join("");
   const accountBlock = accountStatuses.length
     ? `${blockTitle("实盘集群状态", "LIVE FLEET", `<span class="num muted">${accountStatuses.length} 个账户</span>`)}<div class="overview-account-status-grid">${accountRows}</div>`
