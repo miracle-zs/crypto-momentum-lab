@@ -2,6 +2,7 @@ import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import zstandard
@@ -82,6 +83,28 @@ async def test_recovery_commits_multiple_batches_without_serial_timer_waits(
     )
 
     assert result.manifest.row_count == 251
+
+
+async def test_clean_shutdown_skips_only_one_scan(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / recovery_module.CLEAN_SHUTDOWN_MARKER
+    marker.touch()
+    with patch.object(recovery_module.os, "scandir") as scan:
+        results = await recover_archive_root(
+            tmp_path, environment="test", capture_version="test"
+        )
+        scan.assert_not_called()
+    assert results == ()
+    assert not marker.exists()
+
+    # The following run crashes before close. Its temporary must be found.
+    temporary = _temporary_path(tmp_path)
+    temporary.parent.mkdir(parents=True)
+    temporary.write_bytes(b"partial-frame")
+    await recover_archive_root(tmp_path, environment="test", capture_version="test")
+    assert not temporary.exists()
+    assert tuple((tmp_path / ".recovery-quarantine").rglob("*.quarantined"))
 
 
 async def test_recovery_quarantines_empty_temporary_and_continues(

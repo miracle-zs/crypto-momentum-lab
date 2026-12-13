@@ -15,6 +15,7 @@ from crypto_momentum_lab.market_data.agg_trade_recovery import AggTradeRecoveryM
 from crypto_momentum_lab.market_data.binance.connection_pool import (
     BinanceConnectionPoolMetricsSnapshot,
 )
+from crypto_momentum_lab.market_data.capture.queue import QUEUE_WARNING_UTILIZATION
 from crypto_momentum_lab.market_data.capture.service import (
     CaptureMetricsSnapshot,
 )
@@ -31,7 +32,7 @@ async def monitor_market_data_health(
     resource_snapshot: Callable[[], dict[str, int | float | None]] | None = None,
     report_interval_seconds: float = 30.0,
     sample_interval_seconds: float = 1.0,
-    queue_warning_utilization: float = 0.75,
+    queue_warning_utilization: float = QUEUE_WARNING_UTILIZATION,
     queue_critical_utilization: float = 0.90,
     event_loop_lag_warning_seconds: float = 0.05,
     event_loop_lag_critical_seconds: float = 0.50,

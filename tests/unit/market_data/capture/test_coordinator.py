@@ -500,37 +500,45 @@ async def test_coordinator_publishes_recovered_events_and_unrecovered_gaps(
     assert gaps == [gap]
 
 
-async def test_coordinator_bypasses_gap_recovery_under_queue_congestion(
+@pytest.mark.parametrize(
+    ("max_events", "count", "byte_limited", "expected"),
+    [
+        (100_000, 2570, False, False),  # Observed startup burst.
+        (4, 4, False, True),
+        (100_000, 4, True, True),
+    ],
+)
+async def test_recovery_uses_queue_capacity(
     raw_envelope: RawEnvelope,
+    max_events: int,
+    count: int,
+    byte_limited: bool,
+    expected: bool,
 ) -> None:
-    queue = BoundedEnvelopeQueue(max_events=10, max_bytes=100000)
-    fake_recovery = FakeEnvelopeRecovery(
-        AggTradeRecoveryBatch(
-            envelopes=(raw_envelope,),
-            unrecovered_gaps=(),
-        )
+    probe = BoundedEnvelopeQueue(max_events=1, max_bytes=100000)
+    await probe.put(raw_envelope)
+    queue = BoundedEnvelopeQueue(
+        max_events=max_events,
+        max_bytes=probe.current_bytes * count if byte_limited else 134217728,
     )
+    recovery = FakeEnvelopeRecovery(AggTradeRecoveryBatch((raw_envelope,), ()))
     coordinator = CaptureCoordinator(
         queue=queue,
         archive=ControlledArchive(),
         quality=FakeQualityTracker(),
         repository=FakeCaptureRepository(),
-        envelope_recovery=fake_recovery,
-        max_archive_batch_size=1,
-        recovery_bypass_queue_threshold=1,
+        envelope_recovery=recovery,
+        max_archive_batch_size=min(1000, count // 4),
         archive_streams=frozenset({CaptureStream.FORCE_ORDER}),
     )
-
-    # Preload queue with 3 envelopes so queue.size (2) > threshold (1)
-    await queue.put(raw_envelope)
-    await queue.put(raw_envelope)
-    await queue.put(raw_envelope)
+    for _ in range(count):
+        await queue.put(raw_envelope)
 
     task = asyncio.create_task(coordinator.run())
     await coordinator.stop()
     await task
-
-    assert True in fake_recovery.bypass_calls
+    assert recovery.bypass_calls[0] is expected
+    assert recovery.bypass_calls[-1] is False
 
 
 async def test_recovery_type_error_does_not_retry_without_bypass_argument(raw_envelope):

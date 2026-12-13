@@ -114,7 +114,10 @@ from crypto_momentum_lab.persistence.postgres.session import (
 )
 from crypto_momentum_lab.persistence.raw_files.archive import ZstdJsonlArchive
 from crypto_momentum_lab.persistence.raw_files.journal import PendingManifestJournal
-from crypto_momentum_lab.persistence.raw_files.recovery import recover_archive_root
+from crypto_momentum_lab.persistence.raw_files.recovery import (
+    CLEAN_SHUTDOWN_MARKER,
+    recover_archive_root,
+)
 from crypto_momentum_lab.persistence.raw_files.retention import (
     delete_archive_files,
     retention_cutoff_date,
@@ -1484,9 +1487,11 @@ async def run_market_data(
                     *auxiliary_tasks,
                     return_exceptions=True,
                 )
+            capture_closed = False
             try:
                 async with asyncio.timeout(runtime.capture_shutdown_timeout_seconds):
                     await runtime.capture.stop()
+                    capture_closed = True
             except TimeoutError:
                 log.error(
                     "market_data_capture_stop_timed_out",
@@ -1498,7 +1503,11 @@ async def run_market_data(
                 except TimeoutError:
                     capture_task.cancel()
             if capture_task is not None:
-                await asyncio.gather(capture_task, return_exceptions=True)
+                (outcome,) = await asyncio.gather(capture_task, return_exceptions=True)
+                if capture_closed and outcome is None:
+                    await asyncio.to_thread(
+                        (runtime.archive_root / CLEAN_SHUTDOWN_MARKER).touch
+                    )
             await runtime.runtime_state_publisher.stop()
             await runtime.daily_open_prefetcher.stop()
             await runtime.quote_volume_publisher.stop()

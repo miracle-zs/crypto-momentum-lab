@@ -14,6 +14,7 @@ from crypto_momentum_lab.domain.market.models import (
 )
 from crypto_momentum_lab.domain.market.ports import RawArchive
 from crypto_momentum_lab.market_data.capture.queue import (
+    QUEUE_WARNING_UTILIZATION,
     BoundedEnvelopeQueue,
     EnvelopeBatch,
 )
@@ -86,14 +87,11 @@ class CaptureCoordinator:
         archive_streams: frozenset[CaptureStream] | None = None,
         max_archive_batch_size: int = _DEFAULT_MAX_ARCHIVE_BATCH_SIZE,
         cooperative_yield_every: int = _DEFAULT_COOPERATIVE_YIELD_EVERY,
-        recovery_bypass_queue_threshold: int = 1000,
     ) -> None:
         if max_archive_batch_size <= 0:
             raise ValueError("max_archive_batch_size must be positive")
         if cooperative_yield_every <= 0:
             raise ValueError("cooperative_yield_every must be positive")
-        if recovery_bypass_queue_threshold <= 0:
-            raise ValueError("recovery_bypass_queue_threshold must be positive")
         self._queue = queue
         self._archive = archive
         self._quality = quality
@@ -106,7 +104,8 @@ class CaptureCoordinator:
         self._archive_streams = archive_streams
         self._max_archive_batch_size = max_archive_batch_size
         self._cooperative_yield_every = cooperative_yield_every
-        self._recovery_bypass_queue_threshold = recovery_bypass_queue_threshold
+        self._warning_events = queue.max_events * QUEUE_WARNING_UTILIZATION
+        self._warning_bytes = queue.max_bytes * QUEUE_WARNING_UTILIZATION
         self._stopping = False
         self._monitored_symbols: frozenset[str] | None = None
         self._filtered_book_ticker_events = 0
@@ -160,7 +159,12 @@ class CaptureCoordinator:
         try:
             processing_batch = batch.envelopes
             if self._envelope_recovery is not None:
-                bypass = self._queue.size > self._recovery_bypass_queue_threshold
+                # A reconnect burst can exceed one batch with ample room left.
+                bypass = (
+                    self._queue.waiting_producers > 0
+                    or self._queue.size >= self._warning_events
+                    or self._queue.current_bytes >= self._warning_bytes
+                )
                 recovery = await self._envelope_recovery.expand(
                     batch.envelopes, bypass_network=bypass
                 )

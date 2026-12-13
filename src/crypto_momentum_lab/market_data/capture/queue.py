@@ -7,6 +7,8 @@ from datetime import UTC
 
 from crypto_momentum_lab.domain.market.models import CaptureStream, RawEnvelope
 
+QUEUE_WARNING_UTILIZATION = 0.75
+
 
 class CaptureQueueFull(RuntimeError):
     pass

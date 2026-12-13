@@ -122,9 +122,8 @@ services:
   volume-init:
     <<: *app
     user: root
-    entrypoint: ["sh", "-c"]
-    command:
-      - chown -R cml:cml /app/data /app/research-data
+    entrypoint: ["python", "-I", "/usr/local/bin/init-volumes.py"]
+    command: ["cml", "/app/data", "/app/research-data"]
     volumes:
       - market-data:/app/data
       - research-data:/app/research-data

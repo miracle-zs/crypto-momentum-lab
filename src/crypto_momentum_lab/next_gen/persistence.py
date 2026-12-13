@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, NamedTuple, Protocol
@@ -16,6 +16,7 @@ from sqlalchemy import (
     any_,
     bindparam,
     column,
+    false,
     func,
     insert,
     select,
@@ -26,7 +27,6 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from sqlalchemy.orm import aliased
 
 from crypto_momentum_lab.domain.account.models import AccountFillEvent
 from crypto_momentum_lab.domain.market.models import MarketState15s
@@ -47,9 +47,6 @@ from crypto_momentum_lab.persistence.postgres.models import (
     StrategyRuntimeEventRow,
     UniverseEntryRow,
     UniverseSnapshotRow,
-)
-from crypto_momentum_lab.persistence.postgres.runtime_state_repository import (
-    market_state_from_row,
 )
 
 log = structlog.get_logger("next_gen_persistence")
@@ -899,15 +896,20 @@ class PostgresTradingRepository:
             .correlate(requested)
             .lateral("latest_states")
         )
-        state_row = aliased(RuntimeMarketState15sRow, latest)
+        # Project in constructor order, without materializing tracked ORM rows.
+        # is_backfill is a transport flag and is never persisted.
+        columns = [
+            false() if field.name == "is_backfill" else latest.c[field.name]
+            for field in fields(MarketState15s)
+        ]
         statement = (
-            select(state_row)
+            select(*columns)
             .select_from(requested.join(latest, true()))
             .order_by(requested.c.ordinal, latest.c.bucket_start)
         )
-        async with async_sessionmaker(self._engine)() as session:
-            rows = (await session.scalars(statement)).all()
-            return [market_state_from_row(row) for row in rows]
+        async with self._engine.connect() as connection:
+            rows = await connection.execute(statement)
+        return [MarketState15s(*row) for row in rows]
 
     async def async_get_signal_universe(
         self, observed_at: datetime, symbol: str

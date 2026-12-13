@@ -462,8 +462,11 @@ def test_run_market_data_uses_combined_service(
     assert called == [Path("configs/environments/research.yaml")]
 
 
+@pytest.mark.parametrize("stop_timeout", [False, True])
 async def test_run_market_data_keeps_consumer_alive_while_capture_stops(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stop_timeout: bool,
 ) -> None:
     class FakeHealth:
         def __init__(self) -> None:
@@ -497,6 +500,8 @@ async def test_run_market_data_keeps_consumer_alive_while_capture_stops(
         async def stop(self) -> None:
             self.stop_called = True
             self.run_finished.set()
+            if stop_timeout:
+                raise TimeoutError
 
         def metrics_snapshot(self):
             return SimpleNamespace(
@@ -579,7 +584,7 @@ async def test_run_market_data_keeps_consumer_alive_while_capture_stops(
         universe_refresh_interval_minutes=15,
         runtime_state_publisher=publisher,
         capture_repository=object(),
-        archive_root=Path("raw"),
+        archive_root=tmp_path,
         archive_retention_days=7,
         archive_retention_interval_seconds=3600,
         capture_shutdown_timeout_seconds=30,
@@ -627,6 +632,7 @@ async def test_run_market_data_keeps_consumer_alive_while_capture_stops(
     stop_requested.set()
     await asyncio.wait_for(task, timeout=1)
 
+    assert (tmp_path / main.CLEAN_SHUTDOWN_MARKER).exists() is not stop_timeout
     assert capture.stop_called is True
     assert capture.run_finished.is_set()
     assert capture.run_cancelled is False

@@ -20,6 +20,7 @@ from crypto_momentum_lab.domain.market.models import (
 from crypto_momentum_lab.persistence._file_io import fsync_directory
 from crypto_momentum_lab.persistence.raw_files.archive import ZstdJsonlArchive
 
+CLEAN_SHUTDOWN_MARKER = ".capture-clean-shutdown"
 _RECOVERY_BATCH_SIZE = 250
 _DEFAULT_RECOVERY_MAX_CONCURRENCY = 2
 _TEMPORARY_ARCHIVE_SUFFIX = ".tmp"
@@ -271,22 +272,29 @@ def _promote_recovered_files(
 def _temporary_archive_paths(root: Path) -> tuple[Path, ...]:
     """Return interrupted ``*.tmp`` archives in a stable order.
 
-    The archive root holds tens of thousands of hourly symbol directories, so
-    ``Path.rglob`` - a pure-Python recursive walk that materialises a ``Path``
-    for every entry - dominates startup. ``os.walk`` uses the C ``scandir`` fast
-    path and lets us prune the recovery bookkeeping trees in place.
+    On unclean startup, inspect directory entries without following symlinks
+    or issuing a separate symlink check for every hourly partition.
     """
+    # Consume the previous clean close before opening any new writers.
+    # A crash during this run must leave the next startup on the full scan.
+    marker = root / CLEAN_SHUTDOWN_MARKER
+    if marker.exists():
+        marker.unlink()
+        fsync_directory(root)
+        return ()
 
     found: list[Path] = []
-    for directory, subdirectories, filenames in os.walk(root):
-        subdirectories[:] = [
-            name
-            for name in subdirectories
-            if name not in _RECOVERY_INTERNAL_DIRECTORIES
-        ]
-        for filename in filenames:
-            if filename.endswith(_TEMPORARY_ARCHIVE_SUFFIX):
-                found.append(Path(directory, filename))
+    pending = [os.fspath(root)]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in _RECOVERY_INTERNAL_DIRECTORIES:
+                        pending.append(entry.path)
+                elif entry.name.endswith(_TEMPORARY_ARCHIVE_SUFFIX) and entry.is_file(
+                    follow_symlinks=False
+                ):
+                    found.append(Path(entry.path))
     found.sort()
     return tuple(found)
 
