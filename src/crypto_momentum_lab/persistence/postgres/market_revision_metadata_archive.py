@@ -7,12 +7,15 @@ import json
 import os
 import sqlite3
 import zlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from crypto_momentum_lab.persistence.postgres.market_revision_archive import (
     MarketRevisionArchiveError,
+    MarketRevisionArchiveFile,
+    ZstdMarketRevisionPayloadArchive,
     write_market_revision_archive,
 )
 from crypto_momentum_lab.persistence.postgres.models import MarketRevisionRefRow
@@ -44,6 +47,49 @@ def metadata_row(values):
     for name in _DATE_FIELDS:
         values[name] = datetime.fromisoformat(values[name])
     return MarketRevisionRefRow(**values)
+
+
+def write_metadata_snapshot(
+    root: Path, rows: Sequence[MarketRevisionRefRow]
+) -> MarketRevisionArchiveFile:
+    """Write and reread-verify one immutable metadata batch snapshot."""
+    ordered = sorted(rows, key=lambda item: item.published_at)
+    encoded = {row.revision_id: encode_metadata(row) for row in ordered}
+    if len(encoded) != len(ordered):
+        raise MarketRevisionArchiveError("Duplicate revision_id in metadata snapshot")
+    archive = write_market_revision_archive(
+        root=root / "metadata",
+        partition="batches/"
+        + datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        + "_"
+        + uuid4().hex,
+        records=[
+            {
+                "revision_id": row.revision_id,
+                "content_hash": row.content_hash,
+                "payload": encoded[row.revision_id],
+            }
+            for row in ordered
+        ],
+    )
+    reader = ZstdMarketRevisionPayloadArchive(root / "metadata", cache_max_bytes=0)
+    verified_ids: set[str] = set()
+    for record in reader.iter_records(
+        relative_path=archive.relative_path, expected_sha256=archive.sha256
+    ):
+        revision_id = str(record["revision_id"])
+        expected = encoded[revision_id]
+        actual_row = metadata_row(record["payload"])
+        if (
+            actual_row.revision_id != revision_id
+            or actual_row.content_hash != record["content_hash"]
+            or encode_metadata(actual_row) != expected
+        ):
+            raise MarketRevisionArchiveError("Cold metadata verification failed")
+        verified_ids.add(revision_id)
+    if verified_ids != set(encoded):
+        raise MarketRevisionArchiveError("Cold metadata verification failed")
+    return archive
 
 
 class SqliteMarketRevisionMetadataArchive:
@@ -137,21 +183,7 @@ class SqliteMarketRevisionMetadataArchive:
                             "Immutable cold revision identity conflict"
                         )
             if emit_snapshot:
-                write_market_revision_archive(
-                    root=self.path.parent / "metadata",
-                    partition="batches/"
-                    + datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-                    + "_"
-                    + uuid4().hex,
-                    records=[
-                        {
-                            "revision_id": row.revision_id,
-                            "content_hash": row.content_hash,
-                            "payload": encode_metadata(row),
-                        }
-                        for row in ordered
-                    ],
-                )
+                write_metadata_snapshot(self.path.parent, ordered)
             for row in ordered:
                 values = encode_metadata(row)
                 raw = json.dumps(
@@ -268,10 +300,6 @@ class SqliteMarketRevisionMetadataArchive:
 
 def rebuild_metadata_catalog(root: Path) -> int:
     """Rebuild a derived index from checksum-verified immutable batch snapshots."""
-    from crypto_momentum_lab.persistence.postgres.market_revision_archive import (
-        ZstdMarketRevisionPayloadArchive,
-    )
-
     target = root / ("metadata.rebuild-" + uuid4().hex + ".sqlite3")
     catalog = SqliteMarketRevisionMetadataArchive(root)
     catalog.path = target

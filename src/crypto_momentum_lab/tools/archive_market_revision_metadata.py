@@ -1,4 +1,4 @@
-"""Verify cold metadata and payloads before removing bounded hot copies."""
+"""Verify cold payload archives and write metadata snapshots before pruning hot rows."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ from crypto_momentum_lab.persistence.postgres.market_revision_archive import (
     ZstdMarketRevisionPayloadArchive,
 )
 from crypto_momentum_lab.persistence.postgres.market_revision_metadata_archive import (
-    SqliteMarketRevisionMetadataArchive,
     rebuild_metadata_catalog,
+    write_metadata_snapshot,
 )
 from crypto_momentum_lab.persistence.postgres.models import MarketRevisionRefRow
 from crypto_momentum_lab.persistence.postgres.session import create_sync_engine
@@ -32,7 +32,13 @@ _LIVE_REFERENCE_FILTER = """NOT EXISTS (
 
 
 def archive_batch(
-    session, *, catalog, payload_archive, cutoff, batch_size=500, apply=False
+    session,
+    *,
+    archive_root: Path,
+    payload_archive,
+    cutoff,
+    batch_size=500,
+    apply=False,
 ):
     session.execute(text("SET LOCAL lock_timeout='5s'"))
     session.execute(text("SET LOCAL statement_timeout='30s'"))
@@ -63,7 +69,7 @@ def archive_batch(
         payload_archive.verify_members(
             relative_path=path, expected_sha256=digest, members=members
         )
-    catalog.store(rows)
+    write_metadata_snapshot(archive_root, rows)
     # Fresh snapshot recheck plus row locks and writer key-share locks preserve
     # full decision references. Failed file/metadata checks leave hot rows intact.
     result = session.execute(
@@ -118,7 +124,6 @@ def main():
         url.replace("postgresql+asyncpg://", "postgresql+psycopg://")
     )
     factory = sessionmaker(engine, expire_on_commit=False)
-    catalog = SqliteMarketRevisionMetadataArchive(args.archive_root)
     payloads = ZstdMarketRevisionPayloadArchive(args.archive_root, cache_max_bytes=0)
     cutoff = datetime.now(UTC) - timedelta(days=args.retention_days)
     try:
@@ -126,7 +131,7 @@ def main():
             with factory.begin() as session:
                 selected, archived = archive_batch(
                     session,
-                    catalog=catalog,
+                    archive_root=args.archive_root,
                     payload_archive=payloads,
                     cutoff=cutoff,
                     batch_size=args.batch_size,

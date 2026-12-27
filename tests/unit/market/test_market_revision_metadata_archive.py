@@ -9,6 +9,8 @@ from crypto_momentum_lab.persistence.postgres.market_revision_archive import (
 from crypto_momentum_lab.persistence.postgres.market_revision_metadata_archive import (
     SqliteMarketRevisionMetadataArchive,
     encode_metadata,
+    rebuild_metadata_catalog,
+    write_metadata_snapshot,
 )
 from crypto_momentum_lab.persistence.postgres.models import MarketRevisionRefRow
 
@@ -86,10 +88,6 @@ def test_payload_must_be_archived_before_metadata(tmp_path):
 
 
 def test_cold_index_rebuild_preserves_latest_canonical_selection(tmp_path):
-    from crypto_momentum_lab.persistence.postgres.market_revision_metadata_archive import (
-        rebuild_metadata_catalog,
-    )
-
     catalog = SqliteMarketRevisionMetadataArchive(tmp_path)
     old = row()
     new = row("new", offset=10)
@@ -114,3 +112,32 @@ def test_missing_index_requires_rebuild_when_snapshots_exist(tmp_path):
         catalog.get("old")
     with pytest.raises(MarketRevisionArchiveError, match="index is missing"):
         catalog.store([row("new")])
+
+
+def test_snapshot_only_write_skips_sqlite_and_rebuilds_catalog(tmp_path):
+    old = row()
+    new = row("new", offset=10)
+    archive = write_metadata_snapshot(tmp_path, [new, old])
+    assert not (tmp_path / "metadata.sqlite3").exists()
+    assert (tmp_path / "metadata" / archive.relative_path).is_file()
+    assert archive.record_count == 2
+    assert rebuild_metadata_catalog(tmp_path) == 2
+    catalog = SqliteMarketRevisionMetadataArchive(tmp_path)
+    assert encode_metadata(catalog.get("old")) == encode_metadata(old)
+    assert [
+        r.revision_id
+        for r in catalog.for_bucket(
+            old.scope, old.symbol, old.interval, old.bucket_start, canonical=True
+        )
+    ] == ["new"]
+
+
+def test_snapshot_only_write_rejects_duplicate_or_unarchived_rows(tmp_path):
+    with pytest.raises(MarketRevisionArchiveError, match="Duplicate revision_id"):
+        write_metadata_snapshot(tmp_path, [row(), row()])
+    pending = row()
+    pending.payload = {"schema_version": 1}
+    with pytest.raises(MarketRevisionArchiveError, match="before payload"):
+        write_metadata_snapshot(tmp_path, [pending])
+    assert not (tmp_path / "metadata").exists()
+    assert not (tmp_path / "metadata.sqlite3").exists()

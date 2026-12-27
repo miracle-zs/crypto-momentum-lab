@@ -24,6 +24,7 @@ from crypto_momentum_lab.persistence.postgres.market_revision_archive import (
 )
 from crypto_momentum_lab.persistence.postgres.market_revision_metadata_archive import (
     SqliteMarketRevisionMetadataArchive,
+    rebuild_metadata_catalog,
 )
 from crypto_momentum_lab.persistence.postgres.models import (
     DatasetManifestRow,
@@ -130,11 +131,13 @@ def test_cold_metadata_retains_envelope_and_canonical_lookup(
     with metadata_sessions.begin() as session:
         assert archive_batch(
             session,
-            catalog=catalog,
+            archive_root=tmp_path,
             payload_archive=payloads,
             cutoff=start + timedelta(days=1),
             apply=True,
         ) == (1, 1)
+    assert not catalog.path.exists()
+    assert rebuild_metadata_catalog(tmp_path) == 1
     with metadata_sessions() as session:
         assert session.get(MarketRevisionRefRow, envelope.ref.revision_id) is None
     assert repo.load_envelope(envelope.ref.revision_id) == envelope
@@ -177,7 +180,7 @@ def test_full_trace_reference_prevents_hot_metadata_removal(
     with metadata_sessions.begin() as session:
         assert archive_batch(
             session,
-            catalog=catalog,
+            archive_root=tmp_path,
             payload_archive=payloads,
             cutoff=start + timedelta(days=1),
             apply=True,
@@ -197,7 +200,7 @@ def test_bad_payload_archive_keeps_hot_metadata(metadata_sessions, tmp_path):
         with metadata_sessions.begin() as session:
             archive_batch(
                 session,
-                catalog=catalog,
+                archive_root=tmp_path,
                 payload_archive=payloads,
                 cutoff=start + timedelta(days=1),
                 apply=True,
@@ -229,11 +232,13 @@ def test_dataset_manifest_hash_and_replay_survive_metadata_transfer(
     with metadata_sessions.begin() as session:
         assert archive_batch(
             session,
-            catalog=cold,
+            archive_root=tmp_path,
             payload_archive=payloads,
             cutoff=start + timedelta(days=1),
             apply=True,
         ) == (1, 1)
+    assert not cold.path.exists()
+    assert rebuild_metadata_catalog(tmp_path) == 1
     assert repo.load_manifest("before") == manifest
     assert repo.verify_manifest("before")["verified"]
     assert catalog.open_dataset("before") == (envelope,)
@@ -254,11 +259,12 @@ def test_hot_canonical_override_and_cold_target_promotion(metadata_sessions, tmp
     with metadata_sessions.begin() as session:
         archive_batch(
             session,
-            catalog=cold,
+            archive_root=tmp_path,
             payload_archive=payloads,
             cutoff=start + timedelta(days=1),
             apply=True,
         )
+    assert rebuild_metadata_catalog(tmp_path) == 1
     _, new = _make_market_envelope("BTCUSDT", start, Decimal("65001"))
     new = replace(new, ref=replace(new.ref, revision_id="new-canonical"))
     repo.save_envelope(new)
@@ -316,7 +322,7 @@ def test_key_share_writer_blocks_collection_and_committed_trace_protects_row(
                 collector.execute(text(f'SET LOCAL search_path TO "{schema}"'))
                 assert archive_batch(
                     collector,
-                    catalog=catalog,
+                    archive_root=tmp_path,
                     payload_archive=payloads,
                     cutoff=start + timedelta(days=1),
                     apply=True,
@@ -340,7 +346,7 @@ def test_key_share_writer_blocks_collection_and_committed_trace_protects_row(
             collector.execute(text(f'SET LOCAL search_path TO "{schema}"'))
             assert archive_batch(
                 collector,
-                catalog=catalog,
+                archive_root=tmp_path,
                 payload_archive=payloads,
                 cutoff=start + timedelta(days=1),
                 apply=True,
